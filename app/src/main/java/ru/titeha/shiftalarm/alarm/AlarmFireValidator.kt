@@ -39,6 +39,13 @@ object AlarmFireValidator {
    *
    * [globalWeek] — глобальная рабочая неделя пользователя (TC03): та же, с которой будильник
    * планировался. По умолчанию — стандартная неделя страны (сохраняет прежнее поведение).
+   *
+   * [skippedMillis] — срабатывания (epoch millis), помеченные пропущенными через PreRing
+   * (`repo.addSkipped`). A2: если пришедшее срабатывание [scheduledTriggerAtMillis] совпадает с
+   * запомненным пропуском — звонок отклоняем НЕЗАВИСИМО от пересчёта [AlarmTimes.next] (иначе
+   * гонка «skip записан, firing доставлен до cancel» всё ещё прозвонит). Пока параметр не
+   * передаётся из [AlarmReceiver.handleAlarm] — логика ниже его не учитывает; это оставлено для
+   * A2. По умолчанию пусто (сохраняет прежнее поведение).
    */
   fun shouldStartRinging(
     alarm: AlarmEntity,
@@ -47,7 +54,8 @@ object AlarmFireValidator {
     scheduledTriggerAtMillis: Long,
     zoneId: ZoneId = ZoneId.systemDefault(),
     tolerance: Duration = DefaultTolerance,
-    globalWeek: WorkWeek = CountryProfile.RU.standardWeek
+    globalWeek: WorkWeek = CountryProfile.RU.standardWeek,
+    skippedMillis: Set<Long> = emptySet()
   ): Boolean {
     if (!alarm.enabled) {
       return false
