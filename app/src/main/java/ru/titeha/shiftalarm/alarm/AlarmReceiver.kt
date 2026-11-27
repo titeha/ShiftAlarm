@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.UserManager
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -113,19 +114,26 @@ class AlarmReceiver : BroadcastReceiver() {
 
     val periods = periodsFor(repo, alarm)
     val overrides = overridesFor(repo, alarm)
+    val skippedMillis = skippedFor(repo, alarmId)
 
     val shouldRing = AlarmFireValidator.shouldStartRinging(
       alarm = alarm,
       periods = periods,
       overrides = overrides,
       scheduledTriggerAtMillis = scheduledTriggerAtMillis,
-      globalWeek = SettingsStore(context).globalWorkWeek()
+      globalWeek = SettingsStore(context).globalWorkWeek(),
+      skippedMillis = skippedMillis,
     )
 
     if (!shouldRing) {
+      val reason = when {
+        !alarm.enabled -> "будильник выключен"
+        scheduledTriggerAtMillis in skippedMillis -> "пропущено из плашки"
+        else -> "устаревшее срабатывание"
+      }
       AlarmEventLog(context).record(
         AlarmEventType.SKIPPED,
-        "id=$alarmId (устаревшее срабатывание или будильник выключен)",
+        "id=$alarmId ($reason)",
         nowMillis
       )
       // AUD-11 (R-03): отклонённый (устаревший/выключенный) firing — убираем РОВНО его запись из
@@ -236,6 +244,23 @@ class AlarmReceiver : BroadcastReceiver() {
       emptyList()
     }
   }
+
+  /**
+   * Пропущенные срабатывания будильника (epoch millis) для барьера A2. Fail-open: если skip-store
+   * не читается, возвращаем пустое множество — пропуск доказывается положительно, а сбой чтения
+   * БД не должен заглушить легитимный звонок (исходная отказоустойчивость звонка сохраняется).
+   * [CancellationException] пробрасываем: отмену coroutine нельзя глотать (иначе звонок может
+   * стартовать уже после отмены обработки broadcast).
+   */
+  private suspend fun skippedFor(repo: AlarmRepository, alarmId: Long): Set<Long> =
+    try {
+      repo.skippedFor(alarmId).toSet()
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Exception) {
+      Log.w(TAG, "Не удалось прочитать skip-store id=$alarmId — звонок не блокируем", error)
+      emptySet()
+    }
 
   /**
    * Разовый ли будильник — правило живёт в чистом слое ([AlarmTimes.isOneShot]), приёмник только

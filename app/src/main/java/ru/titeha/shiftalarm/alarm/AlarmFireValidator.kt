@@ -41,11 +41,11 @@ object AlarmFireValidator {
    * планировался. По умолчанию — стандартная неделя страны (сохраняет прежнее поведение).
    *
    * [skippedMillis] — срабатывания (epoch millis), помеченные пропущенными через PreRing
-   * (`repo.addSkipped`). A2: если пришедшее срабатывание [scheduledTriggerAtMillis] совпадает с
+   * (`repo.addSkipped`). Если пришедшее срабатывание [scheduledTriggerAtMillis] совпадает с
    * запомненным пропуском — звонок отклоняем НЕЗАВИСИМО от пересчёта [AlarmTimes.next] (иначе
-   * гонка «skip записан, firing доставлен до cancel» всё ещё прозвонит). Пока параметр не
-   * передаётся из [AlarmReceiver.handleAlarm] — логика ниже его не учитывает; это оставлено для
-   * A2. По умолчанию пусто (сохраняет прежнее поведение).
+   * гонка «skip записан, firing доставлен до cancel» всё ещё прозвонит). Сверка точная: и
+   * запись skip, и firing несут одно и то же время звонка, посчитанное одним движком. По
+   * умолчанию пусто (сохраняет прежнее поведение).
    */
   fun shouldStartRinging(
     alarm: AlarmEntity,
@@ -66,6 +66,13 @@ object AlarmFireValidator {
     }
 
     if (scheduledTriggerAtMillis <= 0L) {
+      return false
+    }
+
+    // A2: явный барьер на пути звонка — пропущенное из плашки срабатывание не звонит, даже если
+    // AlarmTimes.next всё ещё считает его ближайшим (skip уже записан, а системный firing ещё не
+    // отменён). Сверка идёт по точному epoch-времени звонка — так же, как в skip-store и DE-плане.
+    if (scheduledTriggerAtMillis in skippedMillis) {
       return false
     }
 

@@ -126,5 +126,3 @@ class AlarmFireValidatorSkipTest {
     assertFalse(result)
   }
 }
-
-
