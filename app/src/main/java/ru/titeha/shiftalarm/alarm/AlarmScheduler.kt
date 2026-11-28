@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import ru.titeha.shiftalarm.AlarmActivity
@@ -223,8 +224,22 @@ object AlarmScheduler {
     val now = System.currentTimeMillis()
     val store = DirectBootAlarmStore(context)
     store.readSkipped().forEach { marker ->
-      if (marker.triggerAtMillis >= now && !repo.isSkipped(marker.alarmId, marker.triggerAtMillis)) {
-        repo.addSkipped(marker.alarmId, marker.triggerAtMillis)
+      try {
+        when (reconcileSkipDecision(marker, repo.byId(marker.alarmId) != null, now)) {
+          ReconcileSkipAction.Skip -> Unit
+          ReconcileSkipAction.RemoveDeOrphan ->
+            store.removeSkipped(marker.alarmId, marker.triggerAtMillis)
+          ReconcileSkipAction.AddToCe ->
+            if (!repo.isSkipped(marker.alarmId, marker.triggerAtMillis)) {
+              repo.addSkipped(marker.alarmId, marker.triggerAtMillis)
+            }
+        }
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Exception) {
+        // R3: ошибка одного маркера (например, FK при конкурентном удалении будильника) не должна
+        // останавливать пересборку общего DE-плана.
+        Log.w(TAG, "reconcile skip id=${marker.alarmId} не удался", error)
       }
     }
   }
@@ -634,6 +649,11 @@ object AlarmScheduler {
             System.currentTimeMillis(),
           )
         }
+      } else {
+        // A3 (R2): безопасная очистка DE-маркеров только ПОСЛЕ успешной записи нового плана:
+        // прошедшие сверх locked-грейса срабатывания гарантированно отсутствуют в новом плане, а
+        // locked-путь отклоняет их и без маркера (overdue-грейс). Освобождает лимит без вытеснения живых.
+        store.removeSkippedOlderThan(System.currentTimeMillis() - LOCKED_BOOT_OVERDUE_GRACE_MS)
       }
     }
   }
