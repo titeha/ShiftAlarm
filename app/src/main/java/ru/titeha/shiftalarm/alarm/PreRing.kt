@@ -224,6 +224,9 @@ class PreRingReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
           try {
             val repo = AlarmRepository(context)
+            // A3: id, чей DE skip-маркер не записан (commit=false) — их плашку не снимаем,
+            // чтобы остался повторный путь действия (см. контракт A3.2 п.2/5).
+            val failedSkipIds = mutableSetOf<Long>()
             groupIds.forEach { id ->
               val alarm = repo.byId(id) ?: return@forEach
               val expected = if (alarm.enabled) {
@@ -257,14 +260,59 @@ class PreRingReceiver : BroadcastReceiver() {
                 PreRingPolicy.DisableAction.SkipCurrentOccurrence -> {
                   // DisableAlarm => expected не null (иначе isStillRelevant был бы false).
                   val ringAt = expected ?: return@forEach
-                  // Повторяющийся: помечаем ТЕКУЩЕЕ срабатывание пропущенным (enabled НЕ меняется),
-                  // reschedule пересчитает следующее непропущенное срабатывание.
-                  repo.addSkipped(id, ringAt)
-                  AlarmScheduler.reschedule(context, repo, alarm)
+                  // A3: DE-маркер — recovery authority. Пишем его СИНХРОННО и проверяем commit(),
+                  // прежде чем считать действие принятым. Без успешного DE commit CE skip не пишем
+                  // и действие не считаем выполненным (плашку оставляем как повторный путь).
+                  val deCommitted = DirectBootAlarmStore(context).addSkipped(id, ringAt)
+                  if (!deCommitted) {
+                    Log.w(TAG, "PreRing id=$id: DE skip-маркер не записан (commit=false) — пропуск не применён")
+                    runCatching {
+                      AlarmEventLog(context).record(
+                        AlarmEventType.ERROR,
+                        "id=$id: DE skip-маркер не записан (commit=false), пропуск не применён",
+                        System.currentTimeMillis(),
+                      )
+                    }
+                    failedSkipIds += id
+                    return@forEach
+                  }
+                  // DE принят → skip авторитетен. CE-запись может упасть — reconcile доберёт из DE.
+                  try {
+                    repo.addSkipped(id, ringAt)
+                  } catch (error: CancellationException) {
+                    throw error
+                  } catch (error: Exception) {
+                    Log.w(TAG, "PreRing id=$id: CE skip не записан — reconcile добавит из DE", error)
+                    runCatching {
+                      AlarmEventLog(context).record(
+                        AlarmEventType.ERROR,
+                        "id=$id: CE skip не записан, reconcile добавит из DE",
+                        System.currentTimeMillis(),
+                      )
+                    }
+                  }
+                  // Перепланирование по union CE+DE; сбой reschedule НЕ снимает DE-маркер
+                  // (повторно доставленный старый trigger будет отклонён по маркеру).
+                  try {
+                    AlarmScheduler.reschedule(context, repo, alarm)
+                  } catch (error: CancellationException) {
+                    throw error
+                  } catch (error: Exception) {
+                    Log.w(TAG, "PreRing id=$id: перепланирование после skip не удалось", error)
+                    runCatching {
+                      AlarmEventLog(context).record(
+                        AlarmEventType.ERROR,
+                        "id=$id: перепланирование после skip не удалось (DE-маркер сохранён)",
+                        System.currentTimeMillis(),
+                      )
+                    }
+                  }
                 }
               }
             }
-            groupIds.forEach { cancelPreRingNotification(context, it) }
+            groupIds.forEach { id ->
+              if (id !in failedSkipIds) cancelPreRingNotification(context, id)
+            }
           } catch (error: CancellationException) {
             throw error
           } catch (error: Exception) {

@@ -114,7 +114,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
     val periods = periodsFor(repo, alarm)
     val overrides = overridesFor(repo, alarm)
-    val skippedMillis = skippedFor(repo, alarmId)
+    val skippedMillis = skippedFor(context, repo, alarmId)
 
     val shouldRing = AlarmFireValidator.shouldStartRinging(
       alarm = alarm,
@@ -202,6 +202,21 @@ class AlarmReceiver : BroadcastReceiver() {
     }
 
     val store = DirectBootAlarmStore(context)
+
+    // A3: совпавший DE skip-маркер — пользователь пропустил это срабатывание из плашки: не звоним,
+    // убираем ровно firing T из DE-плана и ставим следующее допустимое срабатывание (без Room).
+    if (scheduledTriggerAtMillis != AlarmScheduler.NO_TRIGGER_AT_MILLIS &&
+      store.readSkipped().any { it.alarmId == alarmId && it.triggerAtMillis == scheduledTriggerAtMillis }
+    ) {
+      Log.i(TAG, "Locked: срабатывание id=$alarmId пропущено (DE skip-маркер)")
+      DirectBootEventBuffer(context).add(
+        AlarmEventType.SKIPPED.name, "id=$alarmId пропущен из плашки (locked)", now
+      )
+      store.removeFired(alarmId, scheduledTriggerAtMillis)
+      AlarmScheduler.scheduleNextFromCache(context, alarmId, now)
+      return
+    }
+
     val entry = store.read().firstOrNull { it.alarmId == alarmId }
     val label = entry?.label.orEmpty()
 
@@ -246,14 +261,14 @@ class AlarmReceiver : BroadcastReceiver() {
   }
 
   /**
-   * Пропущенные срабатывания будильника (epoch millis) для барьера A2. Fail-open: если skip-store
-   * не читается, возвращаем пустое множество — пропуск доказывается положительно, а сбой чтения
-   * БД не должен заглушить легитимный звонок (исходная отказоустойчивость звонка сохраняется).
-   * [CancellationException] пробрасываем: отмену coroutine нельзя глотать (иначе звонок может
-   * стартовать уже после отмены обработки broadcast).
+   * Пропущенные срабатывания будильника (epoch millis) для барьера A2 — union CE+DE.
+   * Fail-open для CE-read (A2 сохраняется): сбой чтения БД не должен заглушить легитимный звонок.
+   * Успешно прочитанный DE-маркер обязан применяться (A3: DE — recovery authority, доступен и до
+   * разблокировки). [CancellationException] пробрасываем: отмену coroutine нельзя глотать (иначе
+   * звонок может стартовать уже после отмены обработки broadcast).
    */
-  private suspend fun skippedFor(repo: AlarmRepository, alarmId: Long): Set<Long> =
-    try {
+  private suspend fun skippedFor(context: Context, repo: AlarmRepository, alarmId: Long): Set<Long> {
+    val ce = try {
       repo.skippedFor(alarmId).toSet()
     } catch (error: CancellationException) {
       throw error
@@ -261,6 +276,19 @@ class AlarmReceiver : BroadcastReceiver() {
       Log.w(TAG, "Не удалось прочитать skip-store id=$alarmId — звонок не блокируем", error)
       emptySet()
     }
+
+    val de = runCatching {
+      DirectBootAlarmStore(context).readSkipped()
+        .filter { it.alarmId == alarmId }
+        .map { it.triggerAtMillis }
+        .toSet()
+    }.getOrElse { error ->
+      Log.w(TAG, "Не удалось прочитать DE skip-маркеры id=$alarmId", error)
+      emptySet()
+    }
+
+    return ce + de
+  }
 
   /**
    * Разовый ли будильник — правило живёт в чистом слое ([AlarmTimes.isOneShot]), приёмник только
