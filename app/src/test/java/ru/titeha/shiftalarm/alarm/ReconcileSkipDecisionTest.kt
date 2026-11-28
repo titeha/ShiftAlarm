@@ -8,6 +8,8 @@ import org.junit.Test
  * пересборку recovery-плана (FK violation на child без parent) и не должен воскрешаться.
  * A3.3 (Q4): маркер не удаляется, пока его пара ещё есть в DE-плане — иначе locked reboot
  * перевыставил бы снятое срабатывание.
+ * A3.3 (приёмка): сиротство проверяется раньше «прошедшего» — иначе прошедший orphan-маркер вне
+ * плана не удалялся никогда и расходовал лимит маркеров.
  */
 class ReconcileSkipDecisionTest {
 
@@ -49,12 +51,28 @@ class ReconcileSkipDecisionTest {
   }
 
   @Test
-  fun `прошедший маркер удалённого будильника - тоже не воскрешаем`() {
+  fun `прошедший orphan-маркер вне DE-плана удаляется - регрессия порядка условий`() {
+    // До правки порядка первая ветка («triggerAtMillis < now») возвращала Skip, и маркер
+    // удалённого будильника с прошедшим T и отсутствующей записью в плане оставался навсегда:
+    // защищать нечего (Room-путь не звонит, перевыставить пару нечем), а лимит 200 расходуется.
+    assertEquals(
+      ReconcileSkipAction.RemoveDeOrphan,
+      reconcileSkipDecision(
+        SkippedMarker(alarmId = 1L, triggerAtMillis = 999L),
+        alarmExists = false,
+        nowMillis = 1_000L,
+        inDePlan = false,
+      ),
+    )
+  }
+
+  @Test
+  fun `прошедший маркер удалённого будильника, чей T ещё в DE-плане - хранится`() {
     val marker = SkippedMarker(alarmId = 1L, triggerAtMillis = 999L)
-    // Прошедший обрабатывается раньше удаления: его не реплицируем (защищает сам DE).
+    // Плану ещё можно восстановить T при locked reboot — маркер пока остаётся защитой.
     assertEquals(
       ReconcileSkipAction.Skip,
-      reconcileSkipDecision(marker, alarmExists = false, nowMillis = 1_000L, inDePlan = false),
+      reconcileSkipDecision(marker, alarmExists = false, nowMillis = 1_000L, inDePlan = true),
     )
   }
 }
