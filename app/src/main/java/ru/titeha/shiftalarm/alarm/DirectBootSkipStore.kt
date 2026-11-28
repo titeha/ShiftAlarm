@@ -171,6 +171,9 @@ class DirectBootSkipStore(
     /** Есть ли уже какой-либо snapshot на диске (для решения о legacy-импорте). */
     fun exists(): Boolean = file.exists()
 
+    /** Повреждён ли основной/резервный файл (для диагностики — не скрывать как успешный пустой skip). */
+    fun corrupted(): Boolean = file.read().corrupted
+
     /** Идемпотентно добавить маркер; `false` — запись не подтверждена или лимит занят. */
     fun add(marker: SkippedMarker): Boolean = state().add(marker) { file.write(it) }
 

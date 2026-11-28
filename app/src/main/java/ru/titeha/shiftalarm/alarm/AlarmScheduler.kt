@@ -649,12 +649,11 @@ object AlarmScheduler {
             System.currentTimeMillis(),
           )
         }
-      } else {
-        // A3 (R2): безопасная очистка DE-маркеров только ПОСЛЕ успешной записи нового плана:
-        // прошедшие сверх locked-грейса срабатывания гарантированно отсутствуют в новом плане, а
-        // locked-путь отклоняет их и без маркера (overdue-грейс). Освобождает лимит без вытеснения живых.
-        store.removeSkippedOlderThan(System.currentTimeMillis() - LOCKED_BOOT_OVERDUE_GRACE_MS)
       }
+      // A3 cleanup (R2): автоматическая очистка DE skip-маркеров здесь НЕ выполняется. Безопасное
+      // ограничение достигается лимитом в [DirectBootAlarmStore.addSkipped] (отказ новой операции),
+      // а не time-based удалением: условие «поздняя доставка старого intent не разрешит звонок» не
+      // доказано (unlocked-валидатор A2 сверяет с AlarmTimes.next, а не с «не в прошлом»).
     }
   }
 
