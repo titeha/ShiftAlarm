@@ -86,34 +86,6 @@ class OneShotGroupReleaseTest {
   }
 
   @Test
-  fun `A3-3 reconcile сверяет с DE-планом по точной паре`() {
-    val plan = groupPlan()
-
-    assertTrue((1L to ringAt) in planPairs(plan))
-    assertFalse((1L to (ringAt + 60_000L)) in planPairs(plan))
-    // Пока пара завершённого разового ещё в плане, осиротевший маркер не удаляется.
-    assertEquals(
-      ReconcileSkipAction.Skip,
-      reconcileSkipDecision(
-        marker = SkippedMarker(alarmId = 1L, triggerAtMillis = ringAt),
-        alarmExists = false,
-        nowMillis = ringAt - 60_000L,
-        inDePlan = (1L to ringAt) in planPairs(plan),
-      ),
-    )
-    // После снятия записи из плана маркер уже не нужен.
-    assertEquals(
-      ReconcileSkipAction.RemoveDeOrphan,
-      reconcileSkipDecision(
-        marker = SkippedMarker(alarmId = 1L, triggerAtMillis = ringAt),
-        alarmExists = false,
-        nowMillis = ringAt - 60_000L,
-        inDePlan = (1L to ringAt) in planPairs(withoutBase(plan, 1L)),
-      ),
-    )
-  }
-
-  @Test
   fun `A3-3 результат не зависит от порядка участников в группе`() {
     val forward = withoutBase(listOf(oneShot(1, ringAt), recurring(2, ringAt)), alarmId = 1L)
     val reverse = withoutBase(listOf(recurring(2, ringAt), oneShot(1, ringAt)), alarmId = 1L)

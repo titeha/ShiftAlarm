@@ -116,4 +116,10 @@ class AlarmRepository(context: Context) {
   /** Убрать пропуски, чьё время уже прошло ([cutoffMillis] — текущее время в epoch millis). */
   suspend fun cleanupSkippedOlderThan(cutoffMillis: Long) =
     skippedDao.deleteOlderThan(cutoffMillis)
+
+  /**
+   * A3.4 (C3): id всех будильников (включая выключенные) — вход для retention DE-маркеров.
+   * Выключенный будильник существует: его маркер удалять как осиротевший нельзя.
+   */
+  suspend fun allAlarmIds(): Set<Long> = dao.allIds().toSet()
 }

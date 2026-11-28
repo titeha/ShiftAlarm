@@ -223,9 +223,6 @@ object AlarmScheduler {
   private suspend fun reconcileSkipped(context: Context, repo: AlarmRepository) {
     val now = System.currentTimeMillis()
     val store = DirectBootAlarmStore(context)
-    // A3.3 (Q4): план, который ещё может быть перевыставлен locked boot'ом. Пока пара снятого
-    // срабатывания в нём есть, осиротевший маркер — единственная защита от звонка и не удаляется.
-    val dePlanPairs = planPairs(store.read())
     store.readSkipped().forEach { marker ->
       try {
         when (
@@ -233,12 +230,9 @@ object AlarmScheduler {
             marker = marker,
             alarmExists = repo.byId(marker.alarmId) != null,
             nowMillis = now,
-            inDePlan = (marker.alarmId to marker.triggerAtMillis) in dePlanPairs,
           )
         ) {
           ReconcileSkipAction.Skip -> Unit
-          ReconcileSkipAction.RemoveDeOrphan ->
-            store.removeSkipped(marker.alarmId, marker.triggerAtMillis)
           ReconcileSkipAction.AddToCe ->
             if (!repo.isSkipped(marker.alarmId, marker.triggerAtMillis)) {
               repo.addSkipped(marker.alarmId, marker.triggerAtMillis)
@@ -644,9 +638,9 @@ object AlarmScheduler {
       collectMissed(context)
       // Пропущенные срабатывания НЕ удаляем в момент пропуска: запись должна пережить повторное
       // перепланирование в окне до времени звонка (иначе «пропущенное» срабатывание воскреснет на
-      // старте/разблокировке). Удаляем только те, чьё время уже прошло — они больше не нужны.
-      // Чистим здесь (пересборка идёт после любого перепланирования), чтобы таблица не росла бесконечно.
-      repo.cleanupSkippedOlderThan(System.currentTimeMillis())
+      // старте/разблокировке). CE-зеркало чистим по тому же окну, что и DE-маркеры (A3.4 C3):
+      // более ранняя чистка лишила бы unlocked-путь защиты у маркеров без DE-пары.
+      repo.cleanupSkippedOlderThan(ceCleanupCutoff(System.currentTimeMillis()))
 
       val store = DirectBootAlarmStore(context)
 
@@ -692,11 +686,50 @@ object AlarmScheduler {
             System.currentTimeMillis(),
           )
         }
+      } else {
+        // A3.4 (C3): порядок «сначала план, потом маркер». Уборка идёт только после подтверждённой
+        // записи плана, иначе «пары нет в плане» могло быть следствием неудачной записи.
+        pruneSkippedMarkers(context, repo)
       }
-      // A3 cleanup (R2): автоматическая очистка DE skip-маркеров здесь НЕ выполняется. Безопасное
-      // ограничение достигается лимитом в [DirectBootAlarmStore.addSkipped] (отказ новой операции),
-      // а не time-based удалением: условие «поздняя доставка старого intent не разрешит звонок» не
-      // доказано (unlocked-валидатор A2 сверяет с AlarmTimes.next, а не с «не в прошлом»).
+    }
+  }
+
+  /**
+   * A3.4 (C3): убрать DE-маркеры, которые больше никого не защищают ([markersToRemove]).
+   *
+   * Ошибка чтения списка будильников — НЕ основание считать их удалёнными: уборка пропускается
+   * целиком, иначе защитные маркеры живых будильников были бы удалены как осиротевшие.
+   * Неподтверждённая запись маркеров оставляет прежнее состояние — повтор возможен на следующем
+   * перепланировании (идемпотентно).
+   */
+  private suspend fun pruneSkippedMarkers(context: Context, repo: AlarmRepository) {
+    val existingIds = try {
+      repo.allAlarmIds()
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Exception) {
+      Log.w(TAG, "skip-маркеры: уборка пропущена — не удалось прочитать список будильников", error)
+      runCatching {
+        AlarmEventLog(context).record(
+          AlarmEventType.ERROR,
+          "уборка skip-маркеров пропущена: список будильников не прочитан",
+          System.currentTimeMillis(),
+        )
+      }
+      return
+    }
+    val saved = DirectBootAlarmStore(context).pruneSkipped(
+      nowMillis = System.currentTimeMillis(),
+      existingAlarmIds = existingIds,
+    )
+    if (!saved) {
+      runCatching {
+        AlarmEventLog(context).record(
+          AlarmEventType.ERROR,
+          "уборка skip-маркеров не подтверждена (commit=false) — оставлено прежнее состояние",
+          System.currentTimeMillis(),
+        )
+      }
     }
   }
 

@@ -361,19 +361,39 @@ class DirectBootAlarmStore(context: Context) {
         skipStore().add(SkippedMarker(alarmId, triggerAtMillis))
     }
 
-    /** Убрать ровно одну пару `(alarmId, triggerAtMillis)`. `false` — запись не подтверждена. */
-    fun removeSkipped(alarmId: Long, triggerAtMillis: Long): Boolean = synchronized(LOCK) {
-        skipStore().remove(alarmId, triggerAtMillis)
-    }
-
-    /** Удалить прошедшие маркеры (строго раньше [cutoffMillis]). `false` — запись не подтверждена. */
-    fun removeSkippedOlderThan(cutoffMillis: Long): Boolean = synchronized(LOCK) {
-        skipStore().removeOlderThan(cutoffMillis)
-    }
-
-    /** Перезаписать маркеры целиком. `false` — запись не подтверждена. */
-    fun writeSkipped(markers: List<SkippedMarker>): Boolean = synchronized(LOCK) {
-        skipStore().write(markers)
+    /**
+     * A3.4 (C3): убрать маркеры, которые больше никого не защищают ([markersToRemove]).
+     *
+     * Читает **тот же** DE-план, которым пользуются детектор пропусков и locked-путь, и
+     * подтверждённое состояние маркеров — всё под общим [LOCK], поэтому план и маркеры не могут
+     * измениться между вычислением и записью (нет lost update и нет «удалили по устаревшему плану»).
+     *
+     * `true` — удалять было нечего ИЛИ новая версия подтверждена. `false` — запись не подтверждена,
+     * маркеры остались прежними (подтверждённый снимок [SkipMarkerState] меняется только при успехе).
+     */
+    fun pruneSkipped(
+        nowMillis: Long,
+        existingAlarmIds: Set<Long>,
+        windowMs: Long = FiringPolicy.FRESHNESS_WINDOW_MS,
+    ): Boolean = synchronized(LOCK) {
+        val store = skipStore()
+        val markers = store.read()
+        if (markers.isEmpty()) return@synchronized true
+        val removable = markersToRemove(
+            markers = markers,
+            planPairs = planPairs(readBaseLocked()),
+            existingAlarmIds = existingAlarmIds,
+            nowMillis = nowMillis,
+            windowMs = windowMs,
+        )
+        if (removable.isEmpty()) return@synchronized true
+        val saved = store.write(markers - removable.toSet())
+        if (saved) {
+            Log.i(TAG, "skip-маркеры: убрано ${removable.size} (retention)")
+        } else {
+            Log.w(TAG, "skip-маркеры: уборка не подтверждена (commit=false) — оставлено прежнее состояние")
+        }
+        return@synchronized saved
     }
 
     // --- вспомогательные чтения/записи: вызывать ТОЛЬКО под замком [LOCK] ---

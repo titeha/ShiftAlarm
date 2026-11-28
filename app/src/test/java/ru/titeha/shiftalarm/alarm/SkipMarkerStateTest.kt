@@ -99,6 +99,33 @@ class SkipMarkerStateTest {
   }
 
   @Test
+  fun `A3-4 неуспешная запись уборки оставляет подтверждённое состояние`() {
+    // Вход для C3: pruneSkipped пишет сокращённый список через write; при commit=false
+    // подтверждённый снимок не меняется, поэтому маркеры остаются на месте и повтор возможен.
+    val confirmed = listOf(marker(1, 100), marker(2, 200))
+    val disk = FakeDisk(initialStored = confirmed)
+    val state = SkipMarkerState(maxMarkers = 10, initial = confirmed)
+
+    disk.persistResult = false
+    assertFalse(state.write(listOf(marker(2, 200)), disk.persist))
+    assertEquals(confirmed, state.read())
+    assertEquals(confirmed, disk.stored)
+
+    // Повтор после восстановления записи проходит и уже удаляет ровно то, что решил retention.
+    disk.persistResult = true
+    assertTrue(state.write(listOf(marker(2, 200)), disk.persist))
+    assertEquals(listOf(marker(2, 200)), state.read())
+  }
+
+  @Test
+  fun `A3-4 write без изменений подтверждается`() {
+    val disk = FakeDisk()
+    val state = SkipMarkerState(maxMarkers = 10, initial = listOf(marker(1, 100)))
+    assertTrue(state.write(listOf(marker(1, 100)), disk.persist))
+    assertEquals(listOf(marker(1, 100)), state.read())
+  }
+
+  @Test
   fun `removeOlderThan удаляет прошедшие и хранит будущие`() {
     val disk = FakeDisk()
     val state = SkipMarkerState(
