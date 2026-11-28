@@ -94,3 +94,73 @@ internal fun ceCleanupCutoff(
     nowMillis: Long,
     windowMs: Long = FiringPolicy.FRESHNESS_WINDOW_MS,
 ): Long = nowMillis - windowMs
+
+/** A3.4 (F-C5-1): статус одной уборки skip-маркеров. */
+internal enum class SkipPruneStatus {
+    /**
+     * DE-план в памяти не подтверждён записью на диск: уборка отменена целиком, отметка успешной
+     * уборки не пишется (следующий запуск снова сможет её сделать).
+     */
+    PlanNotConfirmed,
+
+    /** Убирать нечего — это успех (отметка успешной уборки обновляется). */
+    NothingToRemove,
+
+    /** Новая версия маркеров подтверждена; [SkipPruneResult.removedCount] записей убрано. */
+    Saved,
+
+    /** Удаление не подтверждено: прежнее подтверждённое состояние маркеров сохранено. */
+    WriteFailed,
+    ;
+
+    /** Уборка завершилась успешно (в том числе когда удалять было нечего). */
+    val isClean: Boolean
+        get() = this == NothingToRemove || this == Saved
+}
+
+/** A3.4 (F-C5-1): результат уборки: статус и число удалённых маркеров (для журнала). */
+internal data class SkipPruneResult(
+    val status: SkipPruneStatus,
+    val removedCount: Int = 0,
+)
+
+/**
+ * A3.4 (F-C5-1): вся уборка skip-маркеров как чистая функция над операциями; production-вызов —
+ * [DirectBootAlarmStore.pruneSkipped] строго внутри общего store LOCK.
+ *
+ * Финальная проверка подтверждённости DE-плана — ПЕРВОЙ и именно здесь. Первоначальная проверка в
+ * `AlarmScheduler.maintenanceLocked` выполняется до suspend-чтения списка будильников, а
+ * конкурентный receiver (`removeFired`/`removeAll` не под `PLAN_MUTEX`) успевает за это время
+ * записать план с `commit=false`: в памяти prefs пары уже нет, на диске — есть. Удаление по такому
+ * «грязному» плану сняло бы D2-guard (ложная карточка «пропущен» после ребута). Пока
+ * подтверждённость не восстановлена, план и маркеры не читаются и ничего не удаляется.
+ *
+ * @param readMarkers/readPlanPairs вызываются только после проверки подтверждённости плана.
+ * @param persist запись нового списка; `true` — подтверждена (диск), `false` — прежнее состояние.
+ */
+internal fun pruneSkipMarkers(
+    planConfirmed: Boolean,
+    readMarkers: () -> List<SkippedMarker>,
+    readPlanPairs: () -> Set<Pair<Long, Long>>,
+    existingAlarmIds: Set<Long>,
+    nowMillis: Long,
+    persist: (List<SkippedMarker>) -> Boolean,
+    windowMs: Long = FiringPolicy.FRESHNESS_WINDOW_MS,
+): SkipPruneResult {
+    if (!planConfirmed) return SkipPruneResult(SkipPruneStatus.PlanNotConfirmed)
+    val markers = readMarkers()
+    if (markers.isEmpty()) return SkipPruneResult(SkipPruneStatus.NothingToRemove)
+    val removable = markersToRemove(
+        markers = markers,
+        planPairs = readPlanPairs(),
+        existingAlarmIds = existingAlarmIds,
+        nowMillis = nowMillis,
+        windowMs = windowMs,
+    )
+    if (removable.isEmpty()) return SkipPruneResult(SkipPruneStatus.NothingToRemove)
+    return if (persist(markers - removable.toSet())) {
+        SkipPruneResult(SkipPruneStatus.Saved, removedCount = removable.size)
+    } else {
+        SkipPruneResult(SkipPruneStatus.WriteFailed)
+    }
+}

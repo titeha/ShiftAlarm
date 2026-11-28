@@ -368,8 +368,15 @@ class DirectBootAlarmStore(context: Context) {
      * подтверждённое состояние маркеров — всё под общим [LOCK], поэтому план и маркеры не могут
      * измениться между вычислением и записью (нет lost update и нет «удалили по устаревшему плану»).
      *
-     * `true` — удалять было нечего ИЛИ новая версия подтверждена. `false` — запись не подтверждена,
-     * маркеры остались прежними (подтверждённый снимок [SkipMarkerState] меняется только при успехе).
+     * A3.4 (F-C5-1): подтверждённость плана перепроверяется здесь, под тем же [LOCK], до чтения
+     * плана и маркеров ([pruneSkipMarkers]). Значение, которое передаётся в `runMaintenance`, было
+     * прочитано до suspend-чтения списка будильников; за это время конкурентный receiver мог
+     * записать план с `commit=false` (в памяти пары нет, на диске есть). По такому плану уборка
+     * запрещена: маркеры остались бы D2-guard, а не были бы удалены.
+     *
+     * `true` — удалять было нечего ИЛИ новая версия подтверждена. `false` — запись не подтверждена
+     * ИЛИ план не подтверждён к моменту уборки: маркеры остались прежними (подтверждённый снимок
+     * [SkipMarkerState] меняется только при успехе), отметка успешной уборки не пишется.
      */
     fun pruneSkipped(
         nowMillis: Long,
@@ -377,23 +384,35 @@ class DirectBootAlarmStore(context: Context) {
         windowMs: Long = FiringPolicy.FRESHNESS_WINDOW_MS,
     ): Boolean = synchronized(LOCK) {
         val store = skipStore()
-        val markers = store.read()
-        if (markers.isEmpty()) return@synchronized true
-        val removable = markersToRemove(
-            markers = markers,
-            planPairs = planPairs(readBaseLocked()),
+        val result = pruneSkipMarkers(
+            // Финальный гейт F-C5-1: читается ЗДЕСЬ, под store LOCK.
+            planConfirmed = planState.isConfirmed,
+            readMarkers = { store.read() },
+            readPlanPairs = { planPairs(readBaseLocked()) },
             existingAlarmIds = existingAlarmIds,
             nowMillis = nowMillis,
+            persist = { next -> store.write(next) },
             windowMs = windowMs,
         )
-        if (removable.isEmpty()) return@synchronized true
-        val saved = store.write(markers - removable.toSet())
-        if (saved) {
-            Log.i(TAG, "skip-маркеры: убрано ${removable.size} (retention)")
-        } else {
-            Log.w(TAG, "skip-маркеры: уборка не подтверждена (commit=false) — оставлено прежнее состояние")
+        when (result.status) {
+            SkipPruneStatus.PlanNotConfirmed -> Log.w(
+                TAG,
+                "skip-маркеры: план не подтверждён записью (commit=false) — уборка отменена",
+            )
+
+            SkipPruneStatus.WriteFailed -> Log.w(
+                TAG,
+                "skip-маркеры: уборка не подтверждена (commit=false) — оставлено прежнее состояние",
+            )
+
+            SkipPruneStatus.Saved -> Log.i(
+                TAG,
+                "skip-маркеры: убрано ${result.removedCount} (retention)",
+            )
+
+            SkipPruneStatus.NothingToRemove -> Unit
         }
-        return@synchronized saved
+        return@synchronized result.status.isClean
     }
 
     /**
