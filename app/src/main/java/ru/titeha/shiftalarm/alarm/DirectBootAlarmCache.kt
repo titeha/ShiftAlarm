@@ -403,7 +403,9 @@ class DirectBootAlarmStore(context: Context) {
      * ребут. Откат часов не мешает обслуживанию — [SkipMaintenance.isDue] считает такую отметку due.
      */
     fun readMaintenanceStamp(): Long? = synchronized(LOCK) {
-        if (!prefs.contains(KEY_MAINTENANCE)) null else prefs.getLong(KEY_MAINTENANCE, 0L)
+        stampState.read {
+            if (prefs.contains(KEY_MAINTENANCE)) prefs.getLong(KEY_MAINTENANCE, 0L) else null
+        }
     }
 
     /**
@@ -412,6 +414,10 @@ class DirectBootAlarmStore(context: Context) {
      */
     fun writeMaintenanceStamp(atMillis: Long): Boolean = synchronized(LOCK) {
         val ok = prefs.edit().putLong(KEY_MAINTENANCE, atMillis).commit()
+        // A3.4 (R-C4-2): подтверждённую отметку двигаем только при успешной записи. При commit=false
+        // память prefs уже содержит новое значение, но throttle по нему включать нельзя — иначе
+        // неуспех превращался бы в «уборка сделана», и повтор бы не случился.
+        stampState.onWrite(ok, atMillis)
         if (!ok) Log.w(TAG, "DirectBootAlarmStore: отметка уборки не записана (commit=false)")
         ok
     }
@@ -515,5 +521,8 @@ class DirectBootAlarmStore(context: Context) {
 
         /** A3.4 (R-C4-1): подтверждённость плана в памяти процесса (общая для всех экземпляров). */
         private val planState = PlanWriteState()
+
+        /** A3.4 (R-C4-2): подтверждённая отметка успешной уборки (общая для всех экземпляров). */
+        private val stampState = ConfirmedStamp()
     }
 }

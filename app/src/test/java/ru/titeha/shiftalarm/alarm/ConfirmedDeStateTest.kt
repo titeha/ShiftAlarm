@@ -2,11 +2,12 @@ package ru.titeha.shiftalarm.alarm
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * A3.4 (R-C4-1): подтверждённое состояние DE-prefs против «грязной» памяти после commit=false.
+ * A3.4 (R-C4-1/R-C4-2): подтверждённое состояние DE-prefs против «грязной» памяти после commit=false.
  *
  * Модель SharedPreferences: изменение сначала попадает в память, и только успешный `commit()`
  * доносит его до диска. Тесты ниже моделируют ровно эти три состояния — память изменена, диск
@@ -51,5 +52,63 @@ class ConfirmedDeStateTest {
 
     // Новый процесс: состояние не наследуется, prefs загружаются с диска.
     assertTrue(PlanWriteState().isConfirmed)
+  }
+
+  // --- ConfirmedStamp: R-C4-2 ---
+
+  @Test
+  fun `отметка до первой загрузки берётся с диска`() {
+    val stamp = ConfirmedStamp()
+    assertNull(stamp.read { null })
+    assertEquals(now - day, ConfirmedStamp().read { now - day })
+  }
+
+  @Test
+  fun `неуспешная запись отметки не двигает подтверждённое значение`() {
+    // Диск и память prefs до записи.
+    var disk = now - 2 * day
+    val memoryDirty = now // память «загрязнена» новым значением при commit=false
+    val stamp = ConfirmedStamp()
+
+    assertEquals(disk, stamp.read { disk })
+    stamp.onWrite(saved = false, atMillis = memoryDirty)
+    assertEquals("подтверждённая отметка не должна стать «грязной»", disk, stamp.read { disk })
+
+    // Составное следствие: следующий запуск остаётся due, повтор уборки случится.
+    assertTrue(SkipMaintenance.isDue(stamp.read { disk }, nowMillis = now, intervalMs = day))
+  }
+
+  @Test
+  fun `успешная запись отметки двигает подтверждённое значение`() {
+    var disk = now - 2 * day
+    val stamp = ConfirmedStamp()
+    assertEquals(disk, stamp.read { disk })
+
+    disk = now
+    stamp.onWrite(saved = true, atMillis = now)
+    assertEquals(now, stamp.read { disk })
+    assertFalse(SkipMaintenance.isDue(stamp.read { disk }, nowMillis = now, intervalMs = day))
+  }
+
+  @Test
+  fun `после перезапуска отметка читается с диска, а не из грязной памяти`() {
+    val before = ConfirmedStamp()
+    val disk = now - 2 * day
+    before.read { disk }
+    before.onWrite(saved = false, atMillis = now)
+
+    // Новый процесс: памяти prefs уже нет, на диске прежнее значение → уборка снова due.
+    val after = ConfirmedStamp()
+    assertEquals(disk, after.read { disk })
+    assertTrue(SkipMaintenance.isDue(after.read { disk }, nowMillis = now, intervalMs = day))
+  }
+
+  @Test
+  fun `сохранённое значение загружается один раз`() {
+    val stamp = ConfirmedStamp()
+    var loads = 0
+    stamp.read { loads += 1; now }
+    stamp.read { loads += 1; now }
+    assertEquals(1, loads)
   }
 }
