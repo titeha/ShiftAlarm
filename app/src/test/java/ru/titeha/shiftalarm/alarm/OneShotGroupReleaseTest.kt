@@ -1,6 +1,7 @@
 package ru.titeha.shiftalarm.alarm
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,6 +62,54 @@ class OneShotGroupReleaseTest {
     assertEquals(
       recurring(2, ringAt),
       rearmCandidate(released.of(2L), emptySet(), nowAfterReboot, graceMs),
+    )
+  }
+
+  @Test
+  fun `A3-3 маркер завершения защищает T, даже если Room ещё не изменён`() {
+    // CP1/CP2: DE-маркер записан, а Room и DE-план ещё старые (смерть процесса или отказ release).
+    val plan = groupPlan()
+    val markers = listOf(SkippedMarker(alarmId = 1L, triggerAtMillis = ringAt))
+    val skipped = skippedPairs(markers)
+    val skippedMillis = markers.map { it.triggerAtMillis }.toSet()
+    val beforeRing = ringAt - 60_000L
+
+    // Locked reboot: запись исключается из плана и не перевыставляется.
+    assertTrue(excludingSkipped(plan, skipped).of(1L).isEmpty())
+    assertNull(rearmCandidate(plan.of(1L), skippedMillis, beforeRing, graceMs))
+    // Locked firing: маркер совпадает с extra по точной паре (это проверяет handleAlarmLocked).
+    assertTrue(markers.any { it.alarmId == 1L && it.triggerAtMillis == ringAt })
+    // Пересборка плана при Room ещё enabled не возвращает T.
+    assertNull(nextCachedUnskipped(plan, 1L, beforeRing, skippedMillis))
+    // И снятое срабатывание не становится ложной карточкой пропуска.
+    assertTrue(missedExcludingSkipped(plan, skipped, ringAt + 10 * 60_000L, 90_000L).of(1L).isEmpty())
+  }
+
+  @Test
+  fun `A3-3 reconcile сверяет с DE-планом по точной паре`() {
+    val plan = groupPlan()
+
+    assertTrue((1L to ringAt) in planPairs(plan))
+    assertFalse((1L to (ringAt + 60_000L)) in planPairs(plan))
+    // Пока пара завершённого разового ещё в плане, осиротевший маркер не удаляется.
+    assertEquals(
+      ReconcileSkipAction.Skip,
+      reconcileSkipDecision(
+        marker = SkippedMarker(alarmId = 1L, triggerAtMillis = ringAt),
+        alarmExists = false,
+        nowMillis = ringAt - 60_000L,
+        inDePlan = (1L to ringAt) in planPairs(plan),
+      ),
+    )
+    // После снятия записи из плана маркер уже не нужен.
+    assertEquals(
+      ReconcileSkipAction.RemoveDeOrphan,
+      reconcileSkipDecision(
+        marker = SkippedMarker(alarmId = 1L, triggerAtMillis = ringAt),
+        alarmExists = false,
+        nowMillis = ringAt - 60_000L,
+        inDePlan = (1L to ringAt) in planPairs(withoutBase(plan, 1L)),
+      ),
     )
   }
 

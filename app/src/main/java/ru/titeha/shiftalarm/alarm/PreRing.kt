@@ -152,11 +152,13 @@ object PreRingPolicy {
 
   /**
    * A3 (R4): снимать ли общую плашку группы после действия «Выключить будильник». Уведомление на
-   * группу одно, поэтому при частичном отказе (хотя бы один участник не принял skip) плашку
+   * группу одно, поэтому при частичном отказе (хотя бы один участник не принял действие) плашку
    * оставляем как повторный путь; иначе снимаем как раньше.
+   * A3.3: «действие не принято» — не только отклонённый skip повторяющегося, но и незафиксированное
+   * завершение разового.
    */
-  fun shouldDismissGroupNotification(failedSkipIds: Collection<Long>): Boolean =
-    failedSkipIds.isEmpty()
+  fun shouldDismissGroupNotification(failedActionIds: Collection<Long>): Boolean =
+    failedActionIds.isEmpty()
 
   private const val NOTIFICATION_BASE = 10_000
   private const val NOTIFICATION_RANGE = 1_000_000
@@ -232,9 +234,9 @@ class PreRingReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
           try {
             val repo = AlarmRepository(context)
-            // A3: id, чей DE skip-маркер не записан (commit=false) — их плашку не снимаем,
-            // чтобы остался повторный путь действия (см. контракт A3.2 п.2/5).
-            val failedSkipIds = mutableSetOf<Long>()
+            // A3: id, для которых действие НЕ принято (DE-факт не зафиксирован) — их плашку не
+            // снимаем, чтобы остался повторный путь (см. контракт A3.2 п.2/5, A3.3 для one-shot).
+            val failedActionIds = mutableSetOf<Long>()
             // Отложенное перепланирование: reschedule (schedulePreRing) снимает общую плашку,
             // поэтому выполняем его только при полном успехе (см. конец блока).
             val rescheduleTasks = mutableListOf<AlarmEntity>()
@@ -264,17 +266,38 @@ class PreRingReceiver : BroadcastReceiver() {
                 PreRingPolicy.DisableAction.CancelNotificationOnly -> return@forEach
 
                 PreRingPolicy.DisableAction.CompleteOneShot -> {
-                  // Разовый: «пропустить текущий звонок» = завершить по правилу обычного срабатывания
-                  // (удалить при deleteAfterFiring, иначе выключить).
+                  // DisableAlarm => expected не null (иначе isStillRelevant был бы false).
+                  val ringAt = expected ?: return@forEach
+                  // A3.3 (Q1/Q2): DE-маркер завершения пишем ДО Room — он единственный durable
+                  // DE-факт «это T звонить нельзя»: locked-путь звонит по системному PI без чтения
+                  // Room, а `reArmFromCache` переставит запись из DE-плана после ребута.
+                  // Смерть процесса или отказ записи после Room оставили бы состояние «завершён,
+                  // но звонок разрешён», поэтому отказ DE = отказ действия (как для skip).
+                  val deCommitted = DirectBootAlarmStore(context).addSkipped(id, ringAt)
+                  if (!deCommitted) {
+                    Log.w(
+                      TAG,
+                      "PreRing id=$id: DE-маркер завершения разового не записан (commit=false) — действие не применено",
+                    )
+                    runCatching {
+                      AlarmEventLog(context).record(
+                        AlarmEventType.ERROR,
+                        "id=$id: DE-маркер завершения разового не записан (commit=false), действие не применено",
+                        System.currentTimeMillis(),
+                      )
+                    }
+                    failedActionIds += id
+                    return@forEach
+                  }
+                  // Маркер авторитетен: снимаем системный сигнал и DE-запись (отказ здесь больше не
+                  // ломает инвариант — нужен только, чтобы не было лишних доставок и честного плана).
+                  releaseFinished(context, alarm.id)
+                  // Только после DE-факта завершаем будильник в Room по правилу обычного срабатывания.
                   if (alarm.deleteAfterFiring) {
                     repo.delete(alarm)
                   } else {
                     repo.update(alarm.copy(enabled = false))
                   }
-                  // A3.3: старый сигнал и DE-запись снимаем СЕЙЧАС, не откладывая до общего reschedule:
-                  // при частичном отказе группы reschedule не выполняется, а locked-путь звонит по
-                  // DE-плану и переставляет его после ребута (`reArmFromCache`).
-                  releaseFinished(context, alarm.id)
                   // Полный успех группы всё равно перепланирует и пересоберёт DE-план (идемпотентно).
                   rescheduleTasks += alarm.copy(enabled = false)
                 }
@@ -295,7 +318,7 @@ class PreRingReceiver : BroadcastReceiver() {
                         System.currentTimeMillis(),
                       )
                     }
-                    failedSkipIds += id
+                    failedActionIds += id
                     return@forEach
                   }
                   // DE принят → skip авторитетен. CE-запись может упасть — reconcile доберёт из DE.
@@ -322,7 +345,7 @@ class PreRingReceiver : BroadcastReceiver() {
             // вызываем reschedule (его schedulePreRing снял бы общую плашку по уже успешному
             // участнику) — полагаемся на DE/CE markers: старый trigger будет отклонён, а
             // перепланирование произойдёт при следующем событии/повторном нажатии.
-            if (PreRingPolicy.shouldDismissGroupNotification(failedSkipIds)) {
+            if (PreRingPolicy.shouldDismissGroupNotification(failedActionIds)) {
               rescheduleTasks.forEach { task ->
                 try {
                   AlarmScheduler.reschedule(context, repo, task)
@@ -343,7 +366,7 @@ class PreRingReceiver : BroadcastReceiver() {
             } else {
               Log.w(
                 TAG,
-                "PreRing: частичный отказ группы (failed=$failedSkipIds) — плашку оставляем как повторный путь"
+                "PreRing: частичный отказ группы (failed=$failedActionIds) — плашку оставляем как повторный путь"
               )
             }
           } catch (error: CancellationException) {

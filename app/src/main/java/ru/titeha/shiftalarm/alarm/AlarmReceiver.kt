@@ -203,14 +203,15 @@ class AlarmReceiver : BroadcastReceiver() {
 
     val store = DirectBootAlarmStore(context)
 
-    // A3: совпавший DE skip-маркер — пользователь пропустил это срабатывание из плашки: не звоним,
-    // убираем ровно firing T из DE-плана и ставим следующее допустимое срабатывание (без Room).
+    // A3: совпавший DE skip-маркер — пользователь снял это срабатывание из плашки (пропуск
+    // повторяющегося A3.2 или завершение разового A3.3, Q1): не звоним, убираем ровно firing T из
+    // DE-плана и ставим следующее допустимое срабатывание (без Room).
     if (scheduledTriggerAtMillis != AlarmScheduler.NO_TRIGGER_AT_MILLIS &&
       store.readSkipped().any { it.alarmId == alarmId && it.triggerAtMillis == scheduledTriggerAtMillis }
     ) {
-      Log.i(TAG, "Locked: срабатывание id=$alarmId пропущено (DE skip-маркер)")
+      Log.i(TAG, "Locked: срабатывание id=$alarmId снято пользователем (DE-маркер)")
       DirectBootEventBuffer(context).add(
-        AlarmEventType.SKIPPED.name, "id=$alarmId пропущен из плашки (locked)", now
+        AlarmEventType.SKIPPED.name, "id=$alarmId срабатывание снято пользователем (locked)", now
       )
       store.removeFired(alarmId, scheduledTriggerAtMillis)
       AlarmScheduler.scheduleNextFromCache(context, alarmId, now)

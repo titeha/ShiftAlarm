@@ -17,13 +17,17 @@ enum class ReconcileSkipAction {
 /**
  * A3 (R3): чистое решение reconcile'а для одного маркера. [alarmExists] — есть ли родительский
  * будильник в Room (FK на `alarms(id) ON DELETE CASCADE` не даст вставить child для удалённого).
+ * [inDePlan] — есть ли эта же пара в текущем DE-плане: пока T может быть восстановлен из плана
+ * (locked reboot), маркер остаётся единственной защитой и удалять его нельзя.
  */
 internal fun reconcileSkipDecision(
     marker: SkippedMarker,
     alarmExists: Boolean,
     nowMillis: Long,
+    inDePlan: Boolean,
 ): ReconcileSkipAction = when {
     marker.triggerAtMillis < nowMillis -> ReconcileSkipAction.Skip
+    !alarmExists && inDePlan -> ReconcileSkipAction.Skip
     !alarmExists -> ReconcileSkipAction.RemoveDeOrphan
     else -> ReconcileSkipAction.AddToCe
 }

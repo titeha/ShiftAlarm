@@ -88,6 +88,10 @@ internal fun withoutSkippedOlderThan(
 internal fun skippedPairs(markers: List<SkippedMarker>): Set<Pair<Long, Long>> =
     markers.map { it.alarmId to it.triggerAtMillis }.toSet()
 
+/** A3.3: пары `(alarmId, triggerAtMillis)` текущего DE-плана — точная сверка с skip-маркерами. */
+internal fun planPairs(cache: List<CachedAlarm>): Set<Pair<Long, Long>> =
+    cache.map { it.alarmId to it.triggerAtMillis }.toSet()
+
 /**
  * A3 (R1/R2): подтверждённое состояние DE skip-маркеров.
  *

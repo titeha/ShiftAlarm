@@ -223,9 +223,19 @@ object AlarmScheduler {
   private suspend fun reconcileSkipped(context: Context, repo: AlarmRepository) {
     val now = System.currentTimeMillis()
     val store = DirectBootAlarmStore(context)
+    // A3.3 (Q4): план, который ещё может быть перевыставлен locked boot'ом. Пока пара снятого
+    // срабатывания в нём есть, осиротевший маркер — единственная защита от звонка и не удаляется.
+    val dePlanPairs = planPairs(store.read())
     store.readSkipped().forEach { marker ->
       try {
-        when (reconcileSkipDecision(marker, repo.byId(marker.alarmId) != null, now)) {
+        when (
+          reconcileSkipDecision(
+            marker = marker,
+            alarmExists = repo.byId(marker.alarmId) != null,
+            nowMillis = now,
+            inDePlan = (marker.alarmId to marker.triggerAtMillis) in dePlanPairs,
+          )
+        ) {
           ReconcileSkipAction.Skip -> Unit
           ReconcileSkipAction.RemoveDeOrphan ->
             store.removeSkipped(marker.alarmId, marker.triggerAtMillis)
