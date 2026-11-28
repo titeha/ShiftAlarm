@@ -161,6 +161,7 @@ class DirectBootSkipStore(
     directory: java.io.File,
     private val maxMarkers: Int,
     fileName: String = "skipped_v1",
+    private val legacy: List<SkippedMarker> = emptyList(),
 ) {
     private val file = DirectBootSkipFile.inDirectory(directory, fileName)
     private var state: SkipMarkerState? = null
@@ -189,6 +190,15 @@ class DirectBootSkipStore(
     fun write(markers: List<SkippedMarker>): Boolean =
         state().write(markers) { file.write(it) }
 
-    private fun state(): SkipMarkerState =
-        state ?: SkipMarkerState(maxMarkers, file.read().markers).also { state = it }
+    /**
+     * Инициализация состояния: файл (если есть) — авторитетен; иначе — [legacy] (in-memory защита
+     * legacy-маркеров, пока первая запись не перенесёт их в файл). Так неудачный перенос legacy не
+     * теряет защиту и не запрещает последующий перенос при первой успешной мутации.
+     */
+    private fun state(): SkipMarkerState {
+        state?.let { return it }
+        val read = file.read()
+        val initial = if (file.exists()) read.markers else legacy
+        return SkipMarkerState(maxMarkers, initial).also { state = it }
+    }
 }

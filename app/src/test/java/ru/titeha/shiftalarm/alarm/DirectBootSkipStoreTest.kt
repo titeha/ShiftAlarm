@@ -137,4 +137,31 @@ class DirectBootSkipStoreTest {
     assertFalse(store.add(marker(3, 300)))
     assertEquals(listOf(marker(1, 100), marker(2, 200)), store.read())
   }
+
+  // --- legacy-импорт (SharedPreferences → файл): неудачный перенос не теряет защиту ---
+
+  @Test
+  fun `legacy маркеры видны пока файла нет - защита не теряется`() {
+    val store = DirectBootSkipStore(
+      tmpFolder.root,
+      maxMarkers = 10,
+      legacy = listOf(marker(1, 100)),
+    )
+    assertEquals(listOf(marker(1, 100)), store.read())
+    assertFalse(store.exists()) // файл ещё не создан — legacy живёт in-memory
+  }
+
+  @Test
+  fun `первая успешная запись переносит legacy в файл`() {
+    val store = DirectBootSkipStore(
+      tmpFolder.root,
+      maxMarkers = 10,
+      legacy = listOf(marker(1, 100)),
+    )
+    assertTrue(store.add(marker(2, 200)))
+
+    // «Перезапуск» без legacy: файл содержит и legacy, и новый маркер.
+    val restarted = DirectBootSkipStore(tmpFolder.root, maxMarkers = 10)
+    assertEquals(listOf(marker(1, 100), marker(2, 200)), restarted.read())
+  }
 }

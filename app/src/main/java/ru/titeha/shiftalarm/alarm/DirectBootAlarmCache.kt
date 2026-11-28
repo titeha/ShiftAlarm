@@ -382,7 +382,7 @@ class DirectBootAlarmStore(context: Context) {
 
     private fun readMissedLocked(): List<CachedAlarm> = decodeLocked(KEY_MISSED)
 
-    /** Legacy: старый SharedPreferences-ключ `skipped_v1` (только для однократного импорта). */
+    /** Legacy: старый SharedPreferences-ключ `skipped_v1` (initial при отсутствии файла). */
     private fun readSkippedLocked(): List<SkippedMarker> =
         prefs.getString(KEY_SKIPPED, null)
             ?.let { DirectBootSkipCodec.decodeOrNull(it) }
@@ -402,29 +402,21 @@ class DirectBootAlarmStore(context: Context) {
 
     /**
      * Глобальный (на процесс) атомарный файловый skip-store. Инициализируется с диска один раз;
-     * при первом обращении однократно импортирует legacy `skipped_v1` из SharedPreferences в файл.
+     * legacy `skipped_v1` из SharedPreferences передаётся как initial и используется только если
+     * файла ещё нет (первая успешная запись перенесёт его в файл). Старое представление не удаляется.
      */
     private fun skipStore(): DirectBootSkipStore {
         sharedSkipStore?.let { return it }
-        val store = DirectBootSkipStore(deDir, MAX_SKIPPED_MARKERS)
-        if (!importLegacySkipped(store)) {
-            // Импорт не подтверждён — не кэшируем, чтобы следующий вызов повторил перенос.
-            Log.w(TAG, "DirectBootAlarmStore: legacy skip-маркеры не перенесены в файл")
-            return store
-        }
+        val store = DirectBootSkipStore(
+            directory = deDir,
+            maxMarkers = MAX_SKIPPED_MARKERS,
+            legacy = readSkippedLocked(),
+        )
         if (store.corrupted()) {
             Log.w(TAG, "DirectBootAlarmStore: skip-файл повреждён — прочитан из backup/пусто")
         }
         sharedSkipStore = store
         return store
-    }
-
-    /** Однократный импорт legacy SharedPreferences-представления в файл (не удаляя старое). */
-    private fun importLegacySkipped(store: DirectBootSkipStore): Boolean {
-        if (store.exists()) return true // файл уже есть — повторный импорт не нужен
-        val legacy = readSkippedLocked()
-        if (legacy.isEmpty()) return true // нечего импортировать
-        return store.write(legacy)
     }
 
     private companion object {
