@@ -94,16 +94,16 @@ class DirectBootSkipStoreTest {
   @Test
   fun `повторная запись той же пары идемпотентна`() {
     val store = store()
-    assertTrue(store.add(marker(1, 100)))
-    assertTrue(store.add(marker(1, 100)))
+    assertEquals(MarkerAddResult.Added, store.add(marker(1, 100)))
+    assertEquals(MarkerAddResult.Added, store.add(marker(1, 100)))
     assertEquals(listOf(marker(1, 100)), store.read())
   }
 
   @Test
   fun `запись второго marker сохраняет оба`() {
     val store = store()
-    assertTrue(store.add(marker(1, 100)))
-    assertTrue(store.add(marker(2, 200)))
+    assertEquals(MarkerAddResult.Added, store.add(marker(1, 100)))
+    assertEquals(MarkerAddResult.Added, store.add(marker(2, 200)))
     assertEquals(listOf(marker(1, 100), marker(2, 200)), store.read())
   }
 
@@ -132,9 +132,9 @@ class DirectBootSkipStoreTest {
   @Test
   fun `лимит отклоняет новую операцию без вытеснения живых маркеров`() {
     val store = store(maxMarkers = 2)
-    assertTrue(store.add(marker(1, 100)))
-    assertTrue(store.add(marker(2, 200)))
-    assertFalse(store.add(marker(3, 300)))
+    assertEquals(MarkerAddResult.Added, store.add(marker(1, 100)))
+    assertEquals(MarkerAddResult.Added, store.add(marker(2, 200)))
+    assertEquals(MarkerAddResult.LimitReached, store.add(marker(3, 300)))
     assertEquals(listOf(marker(1, 100), marker(2, 200)), store.read())
   }
 
@@ -158,7 +158,7 @@ class DirectBootSkipStoreTest {
       maxMarkers = 10,
       legacy = listOf(marker(1, 100)),
     )
-    assertTrue(store.add(marker(2, 200)))
+    assertEquals(MarkerAddResult.Added, store.add(marker(2, 200)))
 
     // «Перезапуск» без legacy: файл содержит и legacy, и новый маркер.
     val restarted = DirectBootSkipStore(tmpFolder.root, maxMarkers = 10)

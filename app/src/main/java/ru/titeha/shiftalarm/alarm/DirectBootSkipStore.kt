@@ -93,6 +93,23 @@ internal fun planPairs(cache: List<CachedAlarm>): Set<Pair<Long, Long>> =
     cache.map { it.alarmId to it.triggerAtMillis }.toSet()
 
 /**
+ * A3.4 (C4): результат добавления маркера.
+ *
+ * «Нет ёмкости» и «ошибка записи» — разные события: первое лечится безопасной уборкой и повтором,
+ * второе повторять уборкой бессмысленно (и нельзя выдавать отказ диска за заполненный лимит).
+ */
+enum class MarkerAddResult {
+    /** Маркер принят (в т.ч. идемпотентный повтор уже существующего). */
+    Added,
+
+    /** Лимит живых маркеров занят: операция отклонена без вытеснения уже принятых. */
+    LimitReached,
+
+    /** Запись не подтверждена (ошибка файла/атомарной замены): прежнее состояние сохранено. */
+    WriteFailed,
+}
+
+/**
  * A3 (R1/R2): подтверждённое состояние DE skip-маркеров.
  *
  * Состояние обновляется **только при подтверждённой записи** (`persist` → `true`): при отказе
@@ -110,13 +127,18 @@ class SkipMarkerState(
 
     /**
      * Идемпотентно добавить маркер. [persist] записывает список и возвращает `true` только при
-     * достоверной фиксации на диске. Возвращает `false`, если запись не подтверждена ИЛИ лимит
-     * [maxMarkers] уже занят живыми маркерами (новая операция отклоняется без потери принятых).
+     * достоверной фиксации на диске. Отличает занятый лимит [maxMarkers] ([MarkerAddResult.LimitReached],
+     * операция отклоняется без потери принятых) от неподтверждённой записи
+     * ([MarkerAddResult.WriteFailed]).
      */
-    fun add(marker: SkippedMarker, persist: (List<SkippedMarker>) -> Boolean): Boolean {
-        if (confirmed.any { it == marker }) return true
-        if (confirmed.size >= maxMarkers) return false
-        return commit(withSkipped(confirmed, marker), persist)
+    fun add(marker: SkippedMarker, persist: (List<SkippedMarker>) -> Boolean): MarkerAddResult {
+        if (confirmed.any { it == marker }) return MarkerAddResult.Added
+        if (confirmed.size >= maxMarkers) return MarkerAddResult.LimitReached
+        return if (commit(withSkipped(confirmed, marker), persist)) {
+            MarkerAddResult.Added
+        } else {
+            MarkerAddResult.WriteFailed
+        }
     }
 
     /** Удалить ровно одну пару; отсутствующая пара — не ошибка (идемпотентно). */
@@ -179,8 +201,8 @@ class DirectBootSkipStore(
     /** Повреждён ли основной/резервный файл (для диагностики — не скрывать как успешный пустой skip). */
     fun corrupted(): Boolean = file.read().corrupted
 
-    /** Идемпотентно добавить маркер; `false` — запись не подтверждена или лимит занят. */
-    fun add(marker: SkippedMarker): Boolean = state().add(marker) { file.write(it) }
+    /** Идемпотентно добавить маркер; результат отличает занятый лимит от ошибки записи. */
+    fun add(marker: SkippedMarker): MarkerAddResult = state().add(marker) { file.write(it) }
 
     /** Удалить ровно одну пару; `false` — запись не подтверждена. */
     fun remove(alarmId: Long, triggerAtMillis: Long): Boolean =

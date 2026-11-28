@@ -686,51 +686,80 @@ object AlarmScheduler {
             System.currentTimeMillis(),
           )
         }
-      } else {
-        // A3.4 (C3): порядок «сначала план, потом маркер». Уборка идёт только после подтверждённой
-        // записи плана, иначе «пары нет в плане» могло быть следствием неудачной записи.
-        pruneSkippedMarkers(context, repo)
       }
+      // A3.4 (C3+C4): порядок «сначала план, потом маркер». Уборка идёт только после подтверждённой
+      // записи плана и не чаще раза в сутки; при `saved == false` вернётся PlanNotSaved и ничего не
+      // тронется (ни маркеры, ни отметка).
+      maintenanceLocked(context = context, repo = repo, planConfirmed = saved, force = false)
     }
   }
 
   /**
-   * A3.4 (C3): убрать DE-маркеры, которые больше никого не защищают ([markersToRemove]).
+   * A3.4 (C4): одна внеплановая безопасная уборка — для заполненной ёмкости маркеров.
    *
-   * Ошибка чтения списка будильников — НЕ основание считать их удалёнными: уборка пропускается
-   * целиком, иначе защитные маркеры живых будильников были бы удалены как осиротевшие.
-   * Неподтверждённая запись маркеров оставляет прежнее состояние — повтор возможен на следующем
-   * перепланировании (идемпотентно).
+   * Берёт [PLAN_MUTEX] сам, поэтому вызывать его можно только снаружи: из `refreshDirectBootCache`
+   * (он уже держит этот mutex) нужно использовать [maintenanceLocked], иначе взаимная блокировка.
+   *
+   * Плашку pre-ring не трогает: ни `reschedule`, ни `schedulePreRing`, ни отмены уведомлений здесь
+   * нет, поэтому неуспешный участник группы сохраняет свой повторный путь.
    */
-  private suspend fun pruneSkippedMarkers(context: Context, repo: AlarmRepository) {
-    val existingIds = try {
-      repo.allAlarmIds()
-    } catch (error: CancellationException) {
-      throw error
-    } catch (error: Exception) {
-      Log.w(TAG, "skip-маркеры: уборка пропущена — не удалось прочитать список будильников", error)
-      runCatching {
-        AlarmEventLog(context).record(
-          AlarmEventType.ERROR,
-          "уборка skip-маркеров пропущена: список будильников не прочитан",
-          System.currentTimeMillis(),
-        )
-      }
-      return
-    }
-    val saved = DirectBootAlarmStore(context).pruneSkipped(
-      nowMillis = System.currentTimeMillis(),
-      existingAlarmIds = existingIds,
+  suspend fun performMaintenance(
+    context: Context,
+    repo: AlarmRepository,
+    force: Boolean = true,
+  ): MaintenanceOutcome = PLAN_MUTEX.withLock {
+    // План не переписываем: уборка идёт по последнему подтверждённому плану на диске, иначе
+    // пришлось бы вызывать reschedule (и его побочные эффекты для плашки).
+    maintenanceLocked(context = context, repo = repo, planConfirmed = true, force = force)
+  }
+
+  /**
+   * A3.4 (C4): сердце обслуживания — решение «пора/не пора» ([runMaintenance]) с настоящими
+   * операциями: DE-план уже подтверждён, список будильников читается из Room, уборка и отметка —
+   * из device-protected хранилища. Вызывать только внутри [PLAN_MUTEX].
+   *
+   * Неуспех (план/чтение будильников/запись маркеров/запись отметки) — отдельный исход, а не
+   * «нечего делать»: отметка успеха не обновляется, диагностика пишется.
+   */
+  private suspend fun maintenanceLocked(
+    context: Context,
+    repo: AlarmRepository,
+    planConfirmed: Boolean,
+    force: Boolean,
+  ): MaintenanceOutcome {
+    val store = DirectBootAlarmStore(context)
+    val now = System.currentTimeMillis()
+    val outcome = runMaintenance(
+      nowMillis = now,
+      stampMillis = store.readMaintenanceStamp(),
+      planConfirmed = planConfirmed,
+      readParentIds = {
+        try {
+          repo.allAlarmIds()
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Exception) {
+          // Ошибка чтения ≠ «будильников нет»: уборка отменяется целиком.
+          Log.w(TAG, "skip-маркеры: уборка пропущена — не удалось прочитать список будильников", error)
+          null
+        }
+      },
+      pruneMarkers = { parentIds -> store.pruneSkipped(now, parentIds) },
+      writeStamp = { atMillis -> store.writeMaintenanceStamp(atMillis) },
+      force = force,
     )
-    if (!saved) {
+    // О неуспехе записи плана уже сообщено выше — не дублируем то же событие.
+    if (outcome.isFailure && outcome != MaintenanceOutcome.PlanNotSaved) {
+      Log.w(TAG, "skip-маркеры: обслуживание не завершено — $outcome")
       runCatching {
         AlarmEventLog(context).record(
           AlarmEventType.ERROR,
-          "уборка skip-маркеров не подтверждена (commit=false) — оставлено прежнее состояние",
+          "уборка skip-маркеров не завершена: $outcome",
           System.currentTimeMillis(),
         )
       }
     }
+    return outcome
   }
 
   /**

@@ -34,9 +34,9 @@ class SkipMarkerStateTest {
     val state = SkipMarkerState(maxMarkers = 10, initial = listOf(marker(1, 100)))
 
     disk.persistResult = false
-    val ok = state.add(marker(2, 200), disk.persist)
+    val result = state.add(marker(2, 200), disk.persist)
 
-    assertFalse(ok)
+    assertEquals(MarkerAddResult.WriteFailed, result)
     // Чтение возвращает ПРЕЖНЕЕ подтверждённое состояние, а не «проскользнувший» в память маркер.
     assertEquals(listOf(marker(1, 100)), state.read())
   }
@@ -50,9 +50,9 @@ class SkipMarkerStateTest {
     state.add(marker(2, 200), disk.persist) // не подтверждено — 2 не появляется
 
     disk.persistResult = true
-    val ok = state.add(marker(3, 300), disk.persist)
+    val result = state.add(marker(3, 300), disk.persist)
 
-    assertTrue(ok)
+    assertEquals(MarkerAddResult.Added, result)
     assertEquals(listOf(marker(1, 100), marker(3, 300)), state.read())
     // Диск записан ровно подтверждённым списком — без «застрявшего» неподтверждённого 2.
     assertEquals(listOf(marker(1, 100), marker(3, 300)), disk.stored)
@@ -74,7 +74,7 @@ class SkipMarkerStateTest {
   fun `повторное добавление существующего маркера идемпотентно`() {
     val disk = FakeDisk()
     val state = SkipMarkerState(maxMarkers = 10, initial = listOf(marker(1, 100)))
-    assertTrue(state.add(marker(1, 100), disk.persist))
+    assertEquals(MarkerAddResult.Added, state.add(marker(1, 100), disk.persist))
     assertEquals(listOf(marker(1, 100)), state.read())
   }
 
@@ -82,11 +82,10 @@ class SkipMarkerStateTest {
   fun `при достижении лимита новая операция отклоняется без потери принятых`() {
     val disk = FakeDisk()
     val state = SkipMarkerState(maxMarkers = 3, initial = listOf(marker(1, 100), marker(2, 200)))
-    assertTrue(state.add(marker(3, 300), disk.persist))
+    assertEquals(MarkerAddResult.Added, state.add(marker(3, 300), disk.persist))
 
-    val ok = state.add(marker(4, 400), disk.persist)
-
-    assertFalse(ok)
+    // A3.4 (C4): занятый лимит отличается от ошибки записи — только он лечится уборкой.
+    assertEquals(MarkerAddResult.LimitReached, state.add(marker(4, 400), disk.persist))
     assertEquals(listOf(marker(1, 100), marker(2, 200), marker(3, 300)), state.read())
   }
 

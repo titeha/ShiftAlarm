@@ -353,11 +353,11 @@ class DirectBootAlarmStore(context: Context) {
     fun readSkipped(): List<SkippedMarker> = synchronized(LOCK) { skipStore().read() }
 
     /**
-     * Идемпотентно добавить skip-маркер. A3.2a: атомарная запись в файл с явным результатом;
-     * `false` — запись не подтверждена (старый snapshot остаётся) ИЛИ достигнут лимит живых
-     * маркеров (новая операция отклоняется без потери принятых).
+     * Идемпотентно добавить skip-маркер. A3.2a: атомарная запись в файл с явным результатом.
+     * A3.4 (C4): результат отличает занятый лимит ([MarkerAddResult.LimitReached]) от
+     * неподтверждённой записи ([MarkerAddResult.WriteFailed]) — только первое лечится уборкой.
      */
-    fun addSkipped(alarmId: Long, triggerAtMillis: Long): Boolean = synchronized(LOCK) {
+    fun addSkipped(alarmId: Long, triggerAtMillis: Long): MarkerAddResult = synchronized(LOCK) {
         skipStore().add(SkippedMarker(alarmId, triggerAtMillis))
     }
 
@@ -394,6 +394,26 @@ class DirectBootAlarmStore(context: Context) {
             Log.w(TAG, "skip-маркеры: уборка не подтверждена (commit=false) — оставлено прежнее состояние")
         }
         return@synchronized saved
+    }
+
+    /**
+     * A3.4 (C4): отметка последней **успешной** уборки маркеров (wall clock, мс) или `null`.
+     *
+     * Живёт в device-protected prefs рядом с планом: доступна в обоих режимах и переживает процесс/
+     * ребут. Откат часов не мешает обслуживанию — [SkipMaintenance.isDue] считает такую отметку due.
+     */
+    fun readMaintenanceStamp(): Long? = synchronized(LOCK) {
+        if (!prefs.contains(KEY_MAINTENANCE)) null else prefs.getLong(KEY_MAINTENANCE, 0L)
+    }
+
+    /**
+     * Записать отметку успешной уборки. `false` — запись не подтверждена: тогда следующий запуск
+     * снова due, а уборка повторится идемпотентно (неуспех не выдаём за успех).
+     */
+    fun writeMaintenanceStamp(atMillis: Long): Boolean = synchronized(LOCK) {
+        val ok = prefs.edit().putLong(KEY_MAINTENANCE, atMillis).commit()
+        if (!ok) Log.w(TAG, "DirectBootAlarmStore: отметка уборки не записана (commit=false)")
+        ok
     }
 
     // --- вспомогательные чтения/записи: вызывать ТОЛЬКО под замком [LOCK] ---
@@ -469,6 +489,7 @@ class DirectBootAlarmStore(context: Context) {
         const val KEY_SNOOZE = "snoozes_v1"
         const val KEY_FIRED_ONESHOT = "fired_oneshot_v1"
         const val KEY_SKIPPED = "skipped_v1"
+        const val KEY_MAINTENANCE = "maintenance_v1"
         const val MAX_MISSED = 10
 
         /** A3: лимит skip-маркеров в device-protected файле (bounded storage). */

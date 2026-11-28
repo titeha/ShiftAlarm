@@ -273,16 +273,16 @@ class PreRingReceiver : BroadcastReceiver() {
                   // Room, а `reArmFromCache` переставит запись из DE-плана после ребута.
                   // Смерть процесса или отказ записи после Room оставили бы состояние «завершён,
                   // но звонок разрешён», поэтому отказ DE = отказ действия (как для skip).
-                  val deCommitted = DirectBootAlarmStore(context).addSkipped(id, ringAt)
-                  if (!deCommitted) {
+                  val deResult = commitMarker(context, repo, id, ringAt)
+                  if (deResult != MarkerAddResult.Added) {
                     Log.w(
                       TAG,
-                      "PreRing id=$id: DE-маркер завершения разового не записан (commit=false) — действие не применено",
+                      "PreRing id=$id: DE-маркер завершения разового не записан ($deResult) — действие не применено",
                     )
                     runCatching {
                       AlarmEventLog(context).record(
                         AlarmEventType.ERROR,
-                        "id=$id: DE-маркер завершения разового не записан (commit=false), действие не применено",
+                        "id=$id: DE-маркер завершения разового не записан ($deResult), действие не применено",
                         System.currentTimeMillis(),
                       )
                     }
@@ -308,13 +308,13 @@ class PreRingReceiver : BroadcastReceiver() {
                   // A3: DE-маркер — recovery authority. Пишем его СИНХРОННО и проверяем commit(),
                   // прежде чем считать действие принятым. Без успешного DE commit CE skip не пишем
                   // и действие не считаем выполненным (плашку оставляем как повторный путь).
-                  val deCommitted = DirectBootAlarmStore(context).addSkipped(id, ringAt)
-                  if (!deCommitted) {
-                    Log.w(TAG, "PreRing id=$id: DE skip-маркер не записан (commit=false) — пропуск не применён")
+                  val deResult = commitMarker(context, repo, id, ringAt)
+                  if (deResult != MarkerAddResult.Added) {
+                    Log.w(TAG, "PreRing id=$id: DE skip-маркер не записан ($deResult) — пропуск не применён")
                     runCatching {
                       AlarmEventLog(context).record(
                         AlarmEventType.ERROR,
-                        "id=$id: DE skip-маркер не записан (commit=false), пропуск не применён",
+                        "id=$id: DE skip-маркер не записан ($deResult), пропуск не применён",
                         System.currentTimeMillis(),
                       )
                     }
@@ -379,6 +379,28 @@ class PreRingReceiver : BroadcastReceiver() {
         }
       }
     }
+  }
+
+  /**
+   * A3.4 (C4): записать DE-маркер с одной внеплановой уборкой при заполненной ёмкости.
+   *
+   * «Заполнено» ([MarkerAddResult.LimitReached]) и «ошибка записи» ([MarkerAddResult.WriteFailed]) —
+   * разные события: только первое лечится уборкой. Уборка — [AlarmScheduler.performMaintenance],
+   * она не вызывает `reschedule`/`schedulePreRing` и поэтому не снимает общую плашку: неуспешный
+   * участник группы сохраняет повторный путь. Повтор добавления ровно один.
+   */
+  private suspend fun commitMarker(
+    context: Context,
+    repo: AlarmRepository,
+    alarmId: Long,
+    ringAt: Long,
+  ): MarkerAddResult {
+    val store = DirectBootAlarmStore(context)
+    val first = store.addSkipped(alarmId, ringAt)
+    if (markerAddRecovery(first) != MarkerAddRecovery.RetryAfterMaintenance) return first
+    val outcome = AlarmScheduler.performMaintenance(context, repo, force = true)
+    Log.w(TAG, "PreRing id=$alarmId: ёмкость маркеров заполнена — внеплановая уборка: $outcome")
+    return store.addSkipped(alarmId, ringAt)
   }
 
   /**
