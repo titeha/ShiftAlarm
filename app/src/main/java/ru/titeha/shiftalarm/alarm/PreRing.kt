@@ -150,6 +150,14 @@ object PreRingPolicy {
   fun shouldHandleAction(action: String?, preRingEnabled: Boolean): Boolean =
     preRingEnabled || action == PreRingReceiver.ACTION_DISABLE
 
+  /**
+   * A3 (R4): снимать ли общую плашку группы после действия «Выключить будильник». Уведомление на
+   * группу одно, поэтому при частичном отказе (хотя бы один участник не принял skip) плашку
+   * оставляем как повторный путь; иначе снимаем как раньше.
+   */
+  fun shouldDismissGroupNotification(failedSkipIds: Collection<Long>): Boolean =
+    failedSkipIds.isEmpty()
+
   private const val NOTIFICATION_BASE = 10_000
   private const val NOTIFICATION_RANGE = 1_000_000
 }
@@ -310,8 +318,13 @@ class PreRingReceiver : BroadcastReceiver() {
                 }
               }
             }
-            groupIds.forEach { id ->
-              if (id !in failedSkipIds) cancelPreRingNotification(context, id)
+            if (PreRingPolicy.shouldDismissGroupNotification(failedSkipIds)) {
+              groupIds.forEach { cancelPreRingNotification(context, it) }
+            } else {
+              Log.w(
+                TAG,
+                "PreRing: частичный отказ группы (failed=$failedSkipIds) — плашку оставляем как повторный путь"
+              )
             }
           } catch (error: CancellationException) {
             throw error

@@ -208,6 +208,13 @@ class PreRingPolicyTest {
     assertEquals(listOf(2L), PreRingPolicy.disableTargets(2L, emptyList()))
   }
 
+  @Test
+  fun `A3 R4 - плашку группы снимаем только при полном успехе`() {
+    assertTrue(PreRingPolicy.shouldDismissGroupNotification(emptyList()))
+    assertFalse(PreRingPolicy.shouldDismissGroupNotification(listOf(2L)))
+    assertFalse(PreRingPolicy.shouldDismissGroupNotification(listOf(1L, 2L)))
+  }
+
   // --- Пропуск текущего звонка (вариант Б): решение по одному будильнику ---
 
   private fun recurring() = AlarmEntity(mode = AlarmEntity.MODE_WEEKLY, daysMask = 1)
