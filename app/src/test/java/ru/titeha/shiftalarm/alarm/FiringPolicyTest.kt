@@ -2,6 +2,7 @@ package ru.titeha.shiftalarm.alarm
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -88,6 +89,40 @@ class FiringPolicyTest {
   fun `сверка идёт по точной паре`() {
     val plan = listOf(cached(1, triggerAt + 1L))
     assertFalse(FiringPolicy.planAdmits(plan, alarmId = 1L, identityMillis = triggerAt))
+  }
+
+  // --- R-C2-1: recovery после отклонённой просроченной доставки ---
+
+  @Test
+  fun `после отклонённой просроченной доставки ставится следующее срабатывание`() {
+    // armed сигнал уже потреблён доставкой: без перевыставления из плана повторяющийся будильник
+    // замолчал бы до следующего boot/unlock/перепланирования. Просроченная запись не выбирается.
+    val next = cached(1, triggerAt + 86_400_000L)
+    val plan = listOf(cached(1, triggerAt), next)
+
+    assertEquals(
+      next,
+      nextCachedUnskipped(
+        plan,
+        alarmId = 1L,
+        nowMillis = triggerAt + window + 1,
+        skippedMillis = emptySet(),
+      ),
+    )
+  }
+
+  @Test
+  fun `разовый не получает повтора после отклонённой просроченной доставки`() {
+    // У разового в плане ровно одна запись — перевыставлять нечего, повтор не создаётся.
+    val plan = listOf(cached(1, triggerAt))
+    assertNull(
+      nextCachedUnskipped(
+        plan,
+        alarmId = 1L,
+        nowMillis = triggerAt + window + 1,
+        skippedMillis = emptySet(),
+      )
+    )
   }
 
   // --- rearmDeliveryMillis ---

@@ -209,14 +209,18 @@ class AlarmReceiver : BroadcastReceiver() {
     val store = DirectBootAlarmStore(context)
 
     // A3.4 (D1/D3): то же окно актуальности, что и в unlocked-ветке. Просроченное сверх окна
-    // срабатывание (ребут занял слишком долго или звонок давний) не звоним; ровно эту запись убираем,
-    // чтобы она не стала ложной карточкой «пропущен» (то же рассуждение, что AUD-11 в unlocked-пути).
+    // срабатывание (ребут занял слишком долго или звонок давний) не звоним.
+    // R-C2-1: armed сигнал уже потреблён этой доставкой, поэтому следующее срабатывание ставим тем
+    // же путём, что и в ветке маркера — иначе повторяющийся будильник замолчал бы до следующего
+    // boot/unlock/перепланирования. Запись самого T в плане не трогаем: карточку «пропущен» и раньше
+    // решал детектор по плану, поведение до C2 не меняется. Для разового следующей записи нет —
+    // повтор не создаётся (`nextCachedUnskipped` вернёт null).
     if (FiringPolicy.isExpired(scheduledTriggerAtMillis, now)) {
       Log.w(TAG, "Locked: срабатывание id=$alarmId просрочено сверх окна актуальности — не звоним")
       DirectBootEventBuffer(context).add(
         AlarmEventType.SKIPPED.name, "id=$alarmId просрочено сверх окна актуальности (locked)", now
       )
-      store.removeFired(alarmId, scheduledTriggerAtMillis)
+      AlarmScheduler.scheduleNextFromCache(context, alarmId, now)
       return
     }
 
