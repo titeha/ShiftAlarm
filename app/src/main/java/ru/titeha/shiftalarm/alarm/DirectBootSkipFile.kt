@@ -3,7 +3,6 @@ package ru.titeha.shiftalarm.alarm
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -25,10 +24,18 @@ data class SkipFileRead(
  * неприемлемый для контракта `commit=false`. Здесь вместо этого:
  *
  * 1. новый список сериализуется во временный файл `.tmp` и синхронизируется на диск;
- * 2. `.tmp` атомарно заменяет основной файл (`renameTo` возвращает явный результат);
- * 3. при неудаче основной файл остаётся прежним, `.tmp` удаляется, возвращается `false` —
- *    старый подтверждённый snapshot остаётся читаемым;
+ * 2. `.tmp` заменяет основной файл через `Files.move(..., REPLACE_EXISTING, ATOMIC_MOVE)`;
+ *    неатомарного fallback нет — если ФС не поддерживает атомарную замену, возвращается `false`;
+ * 3. при неудаче основной файл не меняется (атомарная замена либо целиком, либо никак), `.tmp`
+ *    удаляется, возвращается `false` — старый подтверждённый snapshot остаётся читаемым;
  * 4. после успешной замены основной файл копируется в `.bak` (резерв на случай повреждения).
+ *
+ * Поддерживаемый контракт — **process death и reboot (без потери питания)**. Атомарный
+ * `ATOMIC_MOVE` (POSIX `rename` на внутреннем DE-хранилище Android, ext4/f2fs) гарантирует, что
+ * после завершения записи основной файл содержит либо старый, либо новый snapshot, никогда —
+ * частичный. **Потеря питания не гарантируется**: `fsync` выполняется для файла, но синхронизация
+ * каталога — best-effort. API `java.nio.file.Files.move` с `ATOMIC_MOVE` реализован в Libcore через
+ * `rename(2)`; на устройстве это не перепроверялось (device-проверки не выполнялись).
  *
  * Чтение: основной файл → резервный `.bak` → безопасный пустой результат. Повреждённый основной
  * файл восстанавливается из резервного; признак повреждения возвращается вызывающему для
@@ -96,9 +103,9 @@ class DirectBootSkipFile private constructor(
     }
 
     /**
-     * Заменить основной файл временным. `ATOMIC_MOVE` — где поддерживается ФС; иначе
-     * `REPLACE_EXISTING` без атомарности (тот же том, однопроцессный lock снаружи). Возвращает
-     * `false`, если замена не удалась — основной файл при этом не изменён.
+     * Заменить основной файл временным ТОЛЬКО атомарно. Неатомарного fallback нет: при
+     * `AtomicMoveNotSupportedException`/`IOException` возвращается `false`, и основной файл
+     * не меняется (атомарная замена либо целиком, либо никак).
      */
     private fun commitTmp(): Boolean = try {
         Files.move(
@@ -108,13 +115,6 @@ class DirectBootSkipFile private constructor(
             StandardCopyOption.ATOMIC_MOVE,
         )
         true
-    } catch (_: AtomicMoveNotSupportedException) {
-        try {
-            Files.move(tmp.toPath(), main.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            true
-        } catch (_: IOException) {
-            false
-        }
     } catch (_: IOException) {
         false
     }
@@ -128,6 +128,10 @@ class DirectBootSkipFile private constructor(
         }
     }
 
+    /**
+     * Best-effort синхронизация каталога. Нужна только для устойчивости к потере питания, которая
+     * НЕ входит в поддерживаемый контракт (process death/reboot не требуют directory fsync).
+     */
     private fun syncDirectory(directory: File?) {
         if (directory == null) return
         try {
@@ -136,7 +140,7 @@ class DirectBootSkipFile private constructor(
                 java.nio.file.StandardOpenOption.READ,
             ).use { it.force(true) }
         } catch (_: Exception) {
-            // best-effort: durability каталога не критична для process-death/reboot контракта.
+            // Игнорируем: process-death/reboot контракт не зависит от durability каталога.
         }
     }
 }
