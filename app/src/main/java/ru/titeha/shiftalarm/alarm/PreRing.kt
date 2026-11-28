@@ -235,6 +235,9 @@ class PreRingReceiver : BroadcastReceiver() {
             // A3: id, чей DE skip-маркер не записан (commit=false) — их плашку не снимаем,
             // чтобы остался повторный путь действия (см. контракт A3.2 п.2/5).
             val failedSkipIds = mutableSetOf<Long>()
+            // Отложенное перепланирование: reschedule (schedulePreRing) снимает общую плашку,
+            // поэтому выполняем его только при полном успехе (см. конец блока).
+            val rescheduleTasks = mutableListOf<AlarmEntity>()
             groupIds.forEach { id ->
               val alarm = repo.byId(id) ?: return@forEach
               val expected = if (alarm.enabled) {
@@ -261,8 +264,8 @@ class PreRingReceiver : BroadcastReceiver() {
                   } else {
                     repo.update(alarm.copy(enabled = false))
                   }
-                  // Снять системный сигнал (enabled=false → cancel) и пересобрать DE-кэш без этого будильника.
-                  AlarmScheduler.reschedule(context, repo, alarm.copy(enabled = false))
+                  // Снять системный сигнал и пересобрать DE-кэш — отложенно (см. конец блока).
+                  rescheduleTasks += alarm.copy(enabled = false)
                 }
 
                 PreRingPolicy.DisableAction.SkipCurrentOccurrence -> {
@@ -299,26 +302,32 @@ class PreRingReceiver : BroadcastReceiver() {
                       )
                     }
                   }
-                  // Перепланирование по union CE+DE; сбой reschedule НЕ снимает DE-маркер
-                  // (повторно доставленный старый trigger будет отклонён по маркеру).
-                  try {
-                    AlarmScheduler.reschedule(context, repo, alarm)
-                  } catch (error: CancellationException) {
-                    throw error
-                  } catch (error: Exception) {
-                    Log.w(TAG, "PreRing id=$id: перепланирование после skip не удалось", error)
-                    runCatching {
-                      AlarmEventLog(context).record(
-                        AlarmEventType.ERROR,
-                        "id=$id: перепланирование после skip не удалось (DE-маркер сохранён)",
-                        System.currentTimeMillis(),
-                      )
-                    }
-                  }
+                  rescheduleTasks += alarm
                 }
               }
             }
+
+            // R4: при полном успехе перепланируем и снимаем плашку. При частичном отказе НЕ
+            // вызываем reschedule (его schedulePreRing снял бы общую плашку по уже успешному
+            // участнику) — полагаемся на DE/CE markers: старый trigger будет отклонён, а
+            // перепланирование произойдёт при следующем событии/повторном нажатии.
             if (PreRingPolicy.shouldDismissGroupNotification(failedSkipIds)) {
+              rescheduleTasks.forEach { task ->
+                try {
+                  AlarmScheduler.reschedule(context, repo, task)
+                } catch (error: CancellationException) {
+                  throw error
+                } catch (error: Exception) {
+                  Log.w(TAG, "PreRing id=${task.id}: перепланирование после skip не удалось", error)
+                  runCatching {
+                    AlarmEventLog(context).record(
+                      AlarmEventType.ERROR,
+                      "id=${task.id}: перепланирование после skip не удалось (DE-маркер сохранён)",
+                      System.currentTimeMillis(),
+                    )
+                  }
+                }
+              }
               groupIds.forEach { cancelPreRingNotification(context, it) }
             } else {
               Log.w(
