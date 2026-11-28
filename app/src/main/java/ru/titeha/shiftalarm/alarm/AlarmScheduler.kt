@@ -213,6 +213,22 @@ object AlarmScheduler {
     }
   }
 
+  /**
+   * A3: согласовать CE-зеркало с DE skip-маркерами после DE-success/CE-failure. Добавляет в Room
+   * только будущие маркеры (`triggerAtMillis >= now`), которых ещё нет в CE: прошедшие маркеры
+   * защищает сам DE (union читает его напрямую), а CE-cleanup ниже удалил бы их в тот же цикл —
+   * репликация прошедших только гоняла бы записи вхолостую. Удалённые будильники не восстанавливаются.
+   */
+  private suspend fun reconcileSkipped(context: Context, repo: AlarmRepository) {
+    val now = System.currentTimeMillis()
+    val store = DirectBootAlarmStore(context)
+    store.readSkipped().forEach { marker ->
+      if (marker.triggerAtMillis >= now && !repo.isSkipped(marker.alarmId, marker.triggerAtMillis)) {
+        repo.addSkipped(marker.alarmId, marker.triggerAtMillis)
+      }
+    }
+  }
+
   private suspend fun rescheduleAllLocked(
     context: Context,
     repo: AlarmRepository,
@@ -292,10 +308,19 @@ object AlarmScheduler {
    * Собрать пропущенные звонки из старого DE-кэша (TL02). Вызывается в начале rescheduleAll —
    * до перезаписей кэша циклом перепланирования. Безопасно вызывать повторно: после первой
    * перезаписи просроченных записей в кэше нет.
+   *
+   * A3 (D2): просроченные записи, помеченные DE skip-маркером, НЕ считаются пропущенными —
+   * пользовательский skip не превращается в ложную missed-карточку.
    */
   fun collectMissed(context: Context) {
     val store = DirectBootAlarmStore(context)
-    val stale = staleMissed(store.read(), System.currentTimeMillis(), MISS_GRACE_MS)
+    val skipped = skippedPairs(store.readSkipped())
+    val stale = missedExcludingSkipped(
+      store.read(),
+      skipped,
+      System.currentTimeMillis(),
+      MISS_GRACE_MS
+    )
     if (stale.isEmpty()) return
     // Идемпотентность: повторный вызов до перезаписи кэша не должен дублировать карточки пропусков.
     val known = store.readMissed().map { it.alarmId to it.triggerAtMillis }.toSet()
@@ -304,10 +329,16 @@ object AlarmScheduler {
 
   /**
    * AUD-2: поставить ближайшее будущее срабатывание будильника из device-protected плана — без
-   * обращения к Room (locked-путь). true — сигнал поставлен; false — будущих записей нет.
+   * обращения к Room (locked-путь). A3: помеченные skip-маркером срабатывания пропускаются.
+   * true — сигнал поставлен; false — будущих непропущенных записей нет.
    */
   fun scheduleNextFromCache(context: Context, alarmId: Long, nowMillis: Long): Boolean {
-    val next = nextCached(DirectBootAlarmStore(context).read(), alarmId, nowMillis) ?: return false
+    val store = DirectBootAlarmStore(context)
+    val skipped = store.readSkipped()
+      .filter { it.alarmId == alarmId }
+      .map { it.triggerAtMillis }
+      .toSet()
+    val next = nextCachedUnskipped(store.read(), alarmId, nowMillis, skipped) ?: return false
     return scheduleAt(context = context, alarmId = alarmId, triggerAtMillis = next.triggerAtMillis)
   }
 
@@ -333,8 +364,8 @@ object AlarmScheduler {
   }
 
   /**
-   * Ближайшее НЕпропущенное срабатывание будильника (LocalDateTime). Читает skip-множество
-   * ([AlarmRepository.skippedFor]) один раз и делегирует чистой логике [AlarmTimes.nextUnskipped].
+   * Ближайшее НЕпропущенное срабатывание будильника (LocalDateTime). Читает union CE+DE skip-множества
+   * ([skippedUnion]) один раз и делегирует чистой логике [AlarmTimes.nextUnskipped].
    */
   private suspend fun nextUnskipped(
     context: Context,
@@ -343,7 +374,7 @@ object AlarmScheduler {
     periods: List<AlarmPeriod>,
     overrides: List<ScheduleOverrides.DayOverride>,
   ): LocalDateTime? {
-    val skipped = repo.skippedFor(alarm.id).toSet()
+    val skipped = skippedUnion(context, repo, alarm.id)
     return AlarmTimes.nextUnskipped(
       alarm = alarm,
       periods = periods,
@@ -352,6 +383,24 @@ object AlarmScheduler {
       globalWeek = SettingsStore(context).globalWorkWeek(),
       skippedMillis = skipped,
     )
+  }
+
+  /**
+   * A3: union CE+DE пропущенных срабатываний будильника (epoch millis). CE Room — зеркало,
+   * DE-маркер — recovery authority; ни один путь не должен разрешить trigger, помеченный в любом
+   * из хранилищ. DE читается напрямую (SharedPreferences, синхронно) — доступно и до разблокировки.
+   */
+  private suspend fun skippedUnion(
+    context: Context,
+    repo: AlarmRepository,
+    alarmId: Long,
+  ): Set<Long> {
+    val ce = repo.skippedFor(alarmId).toSet()
+    val de = DirectBootAlarmStore(context).readSkipped()
+      .filter { it.alarmId == alarmId }
+      .map { it.triggerAtMillis }
+      .toSet()
+    return ce + de
   }
 
   /**
@@ -531,6 +580,8 @@ object AlarmScheduler {
     // AUD-14 (R-06): вся пересборка (чтение CE → построение → запись) под одним замком, чтобы
     // конкурентные rescheduleAll/reschedule не записали устаревший снимок последним.
     PLAN_MUTEX.withLock {
+      // A3: сначала добить CE-зеркало из DE-маркеров (DE-success/CE-failure reconciliation).
+      reconcileSkipped(context, repo)
       // AUD-2/B-04: единственная точка перезаписи кэша — пропуски собираем ДО неё (идемпотентно).
       collectMissed(context)
       // Пропущенные срабатывания НЕ удаляем в момент пропуска: запись должна пережить повторное
@@ -555,7 +606,7 @@ object AlarmScheduler {
         val oneShot = AlarmTimes.isOneShot(alarm)
         val periods = offPeriodsFor(repo, alarm)
         val overrides = overridesFor(repo, alarm)
-        val skipped = repo.skippedFor(alarm.id).toSet()
+        val skipped = skippedUnion(context, repo, alarm.id)
         val nextMillis = buildList {
           var cursor = now
           while (size < MAX_PLAN_PER_ALARM) {
@@ -595,16 +646,20 @@ object AlarmScheduler {
   fun reArmFromCache(context: Context) {
     val now = System.currentTimeMillis()
     val store = DirectBootAlarmStore(context)
+    val skippedByAlarm = store.readSkipped().groupBy({ it.alarmId }, { it.triggerAtMillis })
 
     // AUD-2: на будильник в плане несколько записей, а PendingIntent у него один — выставляем
     // ближайшую допустимую запись каждого будильника (просроченные сверх грейса пропускаем).
+    // A3 (D1): записи, помеченные DE skip-маркером, не перевыставляются.
     store.read()
       .groupBy { it.alarmId }
       .forEach { (alarmId, entries) ->
-        val candidate = entries
-          .filter { it.triggerAtMillis >= now - LOCKED_BOOT_OVERDUE_GRACE_MS }
-          .minByOrNull { it.triggerAtMillis }
-          ?: return@forEach
+        val candidate = rearmCandidate(
+          entries = entries,
+          skippedMillis = skippedByAlarm[alarmId].orEmpty().toSet(),
+          nowMillis = now,
+          graceMs = LOCKED_BOOT_OVERDUE_GRACE_MS,
+        ) ?: return@forEach
         scheduleAt(
           context = context,
           alarmId = alarmId,
