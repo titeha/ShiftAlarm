@@ -333,26 +333,32 @@ class DirectBootAlarmStore(context: Context) {
 
     // --- A3: skip-маркеры (DE recovery authority) ---
 
-    /** Skip-маркеры: точные пары `(alarmId, triggerAtMillis)`. */
-    fun readSkipped(): List<SkippedMarker> = synchronized(LOCK) { readSkippedLocked() }
+    /** Skip-маркеры: точные пары `(alarmId, triggerAtMillis)`. Только подтверждённое состояние. */
+    fun readSkipped(): List<SkippedMarker> = synchronized(LOCK) { state().read() }
 
     /**
-     * Идемпотентно добавить skip-маркер. AUD-14: `commit()` с проверкой результата — от записи
-     * зависит, будет ли пропущенное срабатывание отклонено при locked/unlocked восстановлении.
-     * true — маркер достоверно на диске (и в памяти процесса).
+     * Идемпотентно добавить skip-маркер. AUD-14/R1: `commit()` с проверкой результата; состояние
+     * обновляется только при `commit=true`, поэтому `false` не оставляет неподтверждённый маркер
+     * видимым для receiver/scheduler. R2: при достижении лимита новая операция отклоняется (false),
+     * уже принятые маркеры не вытесняются.
      */
     fun addSkipped(alarmId: Long, triggerAtMillis: Long): Boolean = synchronized(LOCK) {
-        writeSkippedLocked(withSkipped(readSkippedLocked(), SkippedMarker(alarmId, triggerAtMillis)))
+        state().add(SkippedMarker(alarmId, triggerAtMillis)) { writeSkippedToDisk(it) }
     }
 
     /** Убрать ровно одну пару `(alarmId, triggerAtMillis)`. AUD-14: `commit()` с проверкой. */
     fun removeSkipped(alarmId: Long, triggerAtMillis: Long): Boolean = synchronized(LOCK) {
-        writeSkippedLocked(withoutSkipped(readSkippedLocked(), alarmId, triggerAtMillis))
+        state().remove(alarmId, triggerAtMillis) { writeSkippedToDisk(it) }
+    }
+
+    /** Удалить прошедшие маркеры (строго раньше [cutoffMillis]). AUD-14: `commit()` с проверкой. */
+    fun removeSkippedOlderThan(cutoffMillis: Long): Boolean = synchronized(LOCK) {
+        state().removeOlderThan(cutoffMillis) { writeSkippedToDisk(it) }
     }
 
     /** Перезаписать маркеры целиком (cleanup/reconcile). AUD-14: `commit()` с проверкой. */
     fun writeSkipped(markers: List<SkippedMarker>): Boolean = synchronized(LOCK) {
-        writeSkippedLocked(markers)
+        state().write(markers) { writeSkippedToDisk(it) }
     }
 
     // --- вспомогательные чтения/записи: вызывать ТОЛЬКО под замком [LOCK] ---
@@ -382,9 +388,9 @@ class DirectBootAlarmStore(context: Context) {
             ?: emptyList()
 
     @Suppress("UseKtx")
-    private fun writeSkippedLocked(markers: List<SkippedMarker>): Boolean {
+    private fun writeSkippedToDisk(markers: List<SkippedMarker>): Boolean {
         val ok = prefs.edit()
-            .putString(KEY_SKIPPED, DirectBootSkipCodec.encode(boundedSkipped(markers, MAX_SKIPPED_MARKERS)))
+            .putString(KEY_SKIPPED, DirectBootSkipCodec.encode(markers))
             .commit()
         if (!ok) Log.w(TAG, "DirectBootAlarmStore: skip-маркеры не записаны (commit=false)")
         return ok
@@ -401,6 +407,10 @@ class DirectBootAlarmStore(context: Context) {
         prefs.getString(key, null)
             ?.let { DirectBootAlarmCacheCodec.decodeOrNull(it) }
             ?: emptyList()
+
+    /** Подтверждённое состояние skip-маркеров (инициализируется с диска один раз на процесс). */
+    private fun state(): SkipMarkerState =
+        skipState ?: SkipMarkerState(MAX_SKIPPED_MARKERS, readSkippedLocked()).also { skipState = it }
 
     private companion object {
         /**
@@ -421,5 +431,12 @@ class DirectBootAlarmStore(context: Context) {
 
         /** A3: лимит skip-маркеров в device-protected prefs (bounded storage). */
         const val MAX_SKIPPED_MARKERS = 200
+
+        /**
+         * A3 (R1): глобальное подтверждённое состояние skip-маркеров — общее для всех экземпляров
+         * [DirectBootAlarmStore] (receiver/scheduler/UI создают их много). Обновляется только при
+         * `commit=true`, поэтому неподтверждённая запись не «видна» другим путям.
+         */
+        private var skipState: SkipMarkerState? = null
     }
 }

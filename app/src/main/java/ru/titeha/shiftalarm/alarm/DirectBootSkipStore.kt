@@ -74,9 +74,9 @@ internal fun withoutSkipped(
 /**
  * Удалить маркеры, чьё время строго раньше [cutoffMillis].
  *
- * В A3.2 эта функция НЕ применяется автоматически для DE-маркеров: безопасная ограниченная
- * retention для поздней доставки intent не определена (см. отчёт A3.2). Функция оставлена чистой,
- * чтобы правило очистки было проверяемо и готово к включению после решения владельца.
+ * Применяется только ПОСЛЕ успешной записи DE-плана (см. `AlarmScheduler.refreshDirectBootCache`):
+ * прошедшие сверх грейса срабатывания гарантированно отсутствуют в новом плане, а locked-путь
+ * отклоняет их и без маркера (по overdue-грейсу в `handleAlarmLocked`).
  */
 internal fun withoutSkippedOlderThan(
     markers: List<SkippedMarker>,
@@ -84,13 +84,71 @@ internal fun withoutSkippedOlderThan(
 ): List<SkippedMarker> =
     markers.filterNot { it.triggerAtMillis < cutoffMillis }
 
-/**
- * Ограничить хранилище последними [max] маркерами — защита device-protected prefs от
- * неограниченного роста (bounded storage). Старейшие вытесняются последними.
- */
-internal fun boundedSkipped(markers: List<SkippedMarker>, max: Int): List<SkippedMarker> =
-    markers.takeLast(max)
-
 /** Пары `(alarmId, triggerAtMillis)` из маркеров — для точечной сверки DE-плана и missed. */
 internal fun skippedPairs(markers: List<SkippedMarker>): Set<Pair<Long, Long>> =
     markers.map { it.alarmId to it.triggerAtMillis }.toSet()
+
+/**
+ * A3 (R1/R2): подтверждённое состояние DE skip-маркеров, отделённое от in-memory-кэша
+ * `SharedPreferences`.
+ *
+ * `SharedPreferences.commit()` всегда обновляет память процесса, но возвращает `false` при отказе
+ * записи на диск. Если читать маркеры из prefs, после `false` неподтверждённый маркер остаётся
+ * «видимым», и действие, объявленное неуспешным, продолжает фильтровать срабатывания. Поэтому
+ * состояние хранится здесь и обновляется **только при подтверждённой записи** (`persist` → `true`).
+ * Чтение всегда возвращает последнее подтверждённое состояние.
+ */
+class SkipMarkerState(
+    private val maxMarkers: Int,
+    initial: List<SkippedMarker> = emptyList(),
+) {
+    private var confirmed: List<SkippedMarker> = initial
+
+    /** Подтверждённые (commit=true) маркеры. */
+    fun read(): List<SkippedMarker> = confirmed
+
+    /**
+     * Идемпотентно добавить маркер. [persist] записывает список и возвращает `true` только при
+     * достоверной фиксации на диске. Возвращает `false`, если запись не подтверждена ИЛИ лимит
+     * [maxMarkers] уже занят живыми маркерами (новая операция отклоняется без потери принятых).
+     */
+    fun add(marker: SkippedMarker, persist: (List<SkippedMarker>) -> Boolean): Boolean {
+        if (confirmed.any { it == marker }) return true
+        if (confirmed.size >= maxMarkers) return false
+        return commit(withSkipped(confirmed, marker), persist)
+    }
+
+    /** Удалить ровно одну пару; отсутствующая пара — не ошибка (идемпотентно). */
+    fun remove(
+        alarmId: Long,
+        triggerAtMillis: Long,
+        persist: (List<SkippedMarker>) -> Boolean,
+    ): Boolean {
+        val next = withoutSkipped(confirmed, alarmId, triggerAtMillis)
+        if (next.size == confirmed.size) return true
+        return commit(next, persist)
+    }
+
+    /** Удалить прошедшие маркеры (строго раньше [cutoffMillis]). */
+    fun removeOlderThan(
+        cutoffMillis: Long,
+        persist: (List<SkippedMarker>) -> Boolean,
+    ): Boolean {
+        val next = withoutSkippedOlderThan(confirmed, cutoffMillis)
+        if (next.size == confirmed.size) return true
+        return commit(next, persist)
+    }
+
+    /** Перезаписать маркеры целиком. */
+    fun write(markers: List<SkippedMarker>, persist: (List<SkippedMarker>) -> Boolean): Boolean =
+        commit(markers, persist)
+
+    private fun commit(
+        next: List<SkippedMarker>,
+        persist: (List<SkippedMarker>) -> Boolean,
+    ): Boolean {
+        val ok = persist(next)
+        if (ok) confirmed = next
+        return ok
+    }
+}

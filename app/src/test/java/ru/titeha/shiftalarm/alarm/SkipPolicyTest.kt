@@ -52,14 +52,6 @@ class SkipPolicyTest {
   }
 
   @Test
-  fun `boundedSkipped хранит последние max маркеров`() {
-    val base = (1L..5L).map { marker(it, it * 100) }
-    assertEquals(base.takeLast(3), boundedSkipped(base, max = 3))
-    assertEquals(base, boundedSkipped(base, max = 10))
-    assertEquals(emptyList<SkippedMarker>(), boundedSkipped(base, max = 0))
-  }
-
-  @Test
   fun `skippedPairs возвращает точные пары`() {
     val markers = listOf(marker(1, 100), marker(2, 200))
     val pairs = skippedPairs(markers)
