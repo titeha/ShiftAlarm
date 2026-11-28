@@ -112,6 +112,25 @@ internal fun staleMissed(
 ): List<CachedAlarm> = cache.filter { it.triggerAtMillis < nowMillis - graceMs }
 
 /**
+ * A3: просроченные записи кэша, НЕ покрытые skip-маркером. Пользовательский skip не должен
+ * превращаться в ложную missed-карточку (D2). Сверка — по точной паре `(alarmId, triggerAtMillis)`.
+ */
+internal fun missedExcludingSkipped(
+  cache: List<CachedAlarm>,
+  skipped: Set<Pair<Long, Long>>,
+  nowMillis: Long,
+  graceMs: Long
+): List<CachedAlarm> = cache.filter {
+  it.triggerAtMillis < nowMillis - graceMs && (it.alarmId to it.triggerAtMillis) !in skipped
+}
+
+/** A3: DE-план без skip-маркеров (по точной паре `(alarmId, triggerAtMillis)`). */
+internal fun excludingSkipped(
+  cache: List<CachedAlarm>,
+  skipped: Set<Pair<Long, Long>>
+): List<CachedAlarm> = cache.filterNot { (it.alarmId to it.triggerAtMillis) in skipped }
+
+/**
  * AUD-2: собрать записи плана одного будильника из списка будущих моментов срабатывания.
  * Чистая функция — покрыта unit-тестами; разовый будильник несёт флаг [CachedAlarm.oneShot].
  */
@@ -159,6 +178,32 @@ internal fun nextCached(
   nowMillis: Long,
 ): CachedAlarm? = cache
   .filter { it.alarmId == alarmId && it.triggerAtMillis > nowMillis }
+  .minByOrNull { it.triggerAtMillis }
+
+/**
+ * A3: ближайшая будущая НЕпропущенная запись этого будильника. [skippedMillis] — trigger-времена
+ * этого же будильника, помеченные skip-маркером (DE или union CE+DE).
+ */
+internal fun nextCachedUnskipped(
+  cache: List<CachedAlarm>,
+  alarmId: Long,
+  nowMillis: Long,
+  skippedMillis: Set<Long>,
+): CachedAlarm? = cache
+  .filter { it.alarmId == alarmId && it.triggerAtMillis > nowMillis && it.triggerAtMillis !in skippedMillis }
+  .minByOrNull { it.triggerAtMillis }
+
+/**
+ * A3: выбор ближайшей допустимой записи будильника для re-arm из кэша (locked boot): не просрочена
+ * сверх [graceMs] и не помечена skip-маркером.
+ */
+internal fun rearmCandidate(
+  entries: List<CachedAlarm>,
+  skippedMillis: Set<Long>,
+  nowMillis: Long,
+  graceMs: Long,
+): CachedAlarm? = entries
+  .filter { it.triggerAtMillis >= nowMillis - graceMs && it.triggerAtMillis !in skippedMillis }
   .minByOrNull { it.triggerAtMillis }
 
 /**
@@ -286,6 +331,30 @@ class DirectBootAlarmStore(context: Context) {
         prefs.edit(commit = true) { remove(KEY_MISSED) }
     }
 
+    // --- A3: skip-маркеры (DE recovery authority) ---
+
+    /** Skip-маркеры: точные пары `(alarmId, triggerAtMillis)`. */
+    fun readSkipped(): List<SkippedMarker> = synchronized(LOCK) { readSkippedLocked() }
+
+    /**
+     * Идемпотентно добавить skip-маркер. AUD-14: `commit()` с проверкой результата — от записи
+     * зависит, будет ли пропущенное срабатывание отклонено при locked/unlocked восстановлении.
+     * true — маркер достоверно на диске (и в памяти процесса).
+     */
+    fun addSkipped(alarmId: Long, triggerAtMillis: Long): Boolean = synchronized(LOCK) {
+        writeSkippedLocked(withSkipped(readSkippedLocked(), SkippedMarker(alarmId, triggerAtMillis)))
+    }
+
+    /** Убрать ровно одну пару `(alarmId, triggerAtMillis)`. AUD-14: `commit()` с проверкой. */
+    fun removeSkipped(alarmId: Long, triggerAtMillis: Long): Boolean = synchronized(LOCK) {
+        writeSkippedLocked(withoutSkipped(readSkippedLocked(), alarmId, triggerAtMillis))
+    }
+
+    /** Перезаписать маркеры целиком (cleanup/reconcile). AUD-14: `commit()` с проверкой. */
+    fun writeSkipped(markers: List<SkippedMarker>): Boolean = synchronized(LOCK) {
+        writeSkippedLocked(markers)
+    }
+
     // --- вспомогательные чтения/записи: вызывать ТОЛЬКО под замком [LOCK] ---
 
     private fun readBaseLocked(): List<CachedAlarm> = decodeLocked(KEY)
@@ -306,6 +375,20 @@ class DirectBootAlarmStore(context: Context) {
     }
 
     private fun readMissedLocked(): List<CachedAlarm> = decodeLocked(KEY_MISSED)
+
+    private fun readSkippedLocked(): List<SkippedMarker> =
+        prefs.getString(KEY_SKIPPED, null)
+            ?.let { DirectBootSkipCodec.decodeOrNull(it) }
+            ?: emptyList()
+
+    @Suppress("UseKtx")
+    private fun writeSkippedLocked(markers: List<SkippedMarker>): Boolean {
+        val ok = prefs.edit()
+            .putString(KEY_SKIPPED, DirectBootSkipCodec.encode(boundedSkipped(markers, MAX_SKIPPED_MARKERS)))
+            .commit()
+        if (!ok) Log.w(TAG, "DirectBootAlarmStore: skip-маркеры не записаны (commit=false)")
+        return ok
+    }
 
     private fun readFiredOneShotsLocked(): Set<String> =
         prefs.getStringSet(KEY_FIRED_ONESHOT, emptySet()).orEmpty()
@@ -333,6 +416,10 @@ class DirectBootAlarmStore(context: Context) {
         const val KEY_MISSED = "missed_v1"
         const val KEY_SNOOZE = "snoozes_v1"
         const val KEY_FIRED_ONESHOT = "fired_oneshot_v1"
+        const val KEY_SKIPPED = "skipped_v1"
         const val MAX_MISSED = 10
+
+        /** A3: лимит skip-маркеров в device-protected prefs (bounded storage). */
+        const val MAX_SKIPPED_MARKERS = 200
     }
 }
