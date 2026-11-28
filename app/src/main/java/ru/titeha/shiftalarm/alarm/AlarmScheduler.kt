@@ -457,6 +457,12 @@ object AlarmScheduler {
   }
 
   fun cancel(context: Context, alarmId: Long) {
+    cancelRing(context, alarmId)
+    cancelPreRing(context, alarmId)
+  }
+
+  /** Снять только системный звонок будильника (без пред-сигнала и без плашки). */
+  private fun cancelRing(context: Context, alarmId: Long) {
     context.getSystemService(AlarmManager::class.java).cancel(
       firePendingIntent(
         context = context,
@@ -464,7 +470,25 @@ object AlarmScheduler {
         triggerAtMillis = NO_TRIGGER_AT_MILLIS
       )
     )
-    cancelPreRing(context, alarmId)
+  }
+
+  /**
+   * A3.3: немедленно снять участника группы, который больше не должен звонить (принятый
+   * `CompleteOneShot`, удалённый участник): системный сигнал + все его записи в DE-плане.
+   *
+   * Зачем отдельно от [reschedule]: действие из плашки для группы завершает участников по одному,
+   * а `reschedule` выполняется только при полном успехе группы. Если другой участник не принял
+   * skip, `rescheduleTasks` не выполняется и старый `setAlarmClock` на T остался бы выставленным:
+   * до разблокировки `AlarmReceiver` звонит по DE-плану, не читая Room, а `reArmFromCache`
+   * переставил бы ту же запись после ребута.
+   *
+   * Узкая операция: НЕ вызывает [reschedule]/`refreshDirectBootCache` и НЕ снимает плашку
+   * (`cancelPreRing` снял бы общую плашку группы по любому участнику, а она нужна как повторный
+   * путь для неуспешного участника). `false` — DE-план не подтвердил снятие записи.
+   */
+  fun releaseFinishedAlarm(context: Context, alarmId: Long): Boolean {
+    cancelRing(context, alarmId)
+    return DirectBootAlarmStore(context).removeAll(alarmId)
   }
 
   /**

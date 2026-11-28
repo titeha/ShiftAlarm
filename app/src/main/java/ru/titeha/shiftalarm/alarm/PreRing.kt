@@ -239,7 +239,14 @@ class PreRingReceiver : BroadcastReceiver() {
             // поэтому выполняем его только при полном успехе (см. конец блока).
             val rescheduleTasks = mutableListOf<AlarmEntity>()
             groupIds.forEach { id ->
-              val alarm = repo.byId(id) ?: return@forEach
+              // A3.3: участник мог быть удалён между публикацией плашки и нажатием. Room уже не знает
+              // о нём, но старый системный сигнал/DE-запись могли остаться — тогда locked-путь
+              // прозвонит удалённый будильник. Снимаем его из recovery-плана как завершённого.
+              val alarm = repo.byId(id)
+              if (alarm == null) {
+                releaseFinished(context, id)
+                return@forEach
+              }
               val expected = if (alarm.enabled) {
                 AlarmScheduler.nextTriggerAtMillis(context, repo, alarm)
               } else {
@@ -264,7 +271,11 @@ class PreRingReceiver : BroadcastReceiver() {
                   } else {
                     repo.update(alarm.copy(enabled = false))
                   }
-                  // Снять системный сигнал и пересобрать DE-кэш — отложенно (см. конец блока).
+                  // A3.3: старый сигнал и DE-запись снимаем СЕЙЧАС, не откладывая до общего reschedule:
+                  // при частичном отказе группы reschedule не выполняется, а locked-путь звонит по
+                  // DE-плану и переставляет его после ребута (`reArmFromCache`).
+                  releaseFinished(context, alarm.id)
+                  // Полный успех группы всё равно перепланирует и пересоберёт DE-план (идемпотентно).
                   rescheduleTasks += alarm.copy(enabled = false)
                 }
 
@@ -344,6 +355,25 @@ class PreRingReceiver : BroadcastReceiver() {
           }
         }
       }
+    }
+  }
+
+  /**
+   * A3.3: снять участника из системного сигнала и DE-плана сразу, не дожидаясь общего reschedule
+   * группы (см. [AlarmScheduler.releaseFinishedAlarm]). Отказ записи не выдаём за успех
+   * диагностикой, но и плашку «на всякий случай» не оставляем: Room уже изменён, повторять
+   * действие пользователю нечего.
+   */
+  private fun releaseFinished(context: Context, alarmId: Long) {
+    if (AlarmScheduler.releaseFinishedAlarm(context, alarmId)) return
+    Log.w(TAG, "PreRing id=$alarmId: DE-запись снятого будильника не удалена (commit=false)")
+    runCatching {
+      AlarmEventLog(context).record(
+        AlarmEventType.ERROR,
+        "id=$alarmId: DE-запись снятого будильника не удалена (commit=false) — " +
+          "после ребута в locked-режиме возможен старый звонок",
+        System.currentTimeMillis(),
+      )
     }
   }
 
