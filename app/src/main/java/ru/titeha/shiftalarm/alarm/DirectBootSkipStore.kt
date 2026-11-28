@@ -89,14 +89,11 @@ internal fun skippedPairs(markers: List<SkippedMarker>): Set<Pair<Long, Long>> =
     markers.map { it.alarmId to it.triggerAtMillis }.toSet()
 
 /**
- * A3 (R1/R2): подтверждённое состояние DE skip-маркеров, отделённое от in-memory-кэша
- * `SharedPreferences`.
+ * A3 (R1/R2): подтверждённое состояние DE skip-маркеров.
  *
- * `SharedPreferences.commit()` всегда обновляет память процесса, но возвращает `false` при отказе
- * записи на диск. Если читать маркеры из prefs, после `false` неподтверждённый маркер остаётся
- * «видимым», и действие, объявленное неуспешным, продолжает фильтровать срабатывания. Поэтому
- * состояние хранится здесь и обновляется **только при подтверждённой записи** (`persist` → `true`).
- * Чтение всегда возвращает последнее подтверждённое состояние.
+ * Состояние обновляется **только при подтверждённой записи** (`persist` → `true`): при отказе
+ * записи новый маркер не становится «видимым», и действие, объявленное неуспешным, не продолжает
+ * фильтровать срабатывания. Чтение всегда возвращает последнее подтверждённое состояние.
  */
 class SkipMarkerState(
     private val maxMarkers: Int,
@@ -151,4 +148,44 @@ class SkipMarkerState(
         if (ok) confirmed = next
         return ok
     }
+}
+
+/**
+ * A3.2a: политика DE skip-маркеров поверх атомарного файла [DirectBootSkipFile].
+ *
+ * Чистый (без `android.*`) seam: чтение/запись идёт в файл, идемпотентность, точечное удаление и
+ * лимит — в [SkipMarkerState]. Используется android-обёрткой [DirectBootAlarmStore], а в тестах —
+ * напрямую на временной директории.
+ */
+class DirectBootSkipStore(
+    directory: java.io.File,
+    private val maxMarkers: Int,
+    fileName: String = "skipped_v1",
+) {
+    private val file = DirectBootSkipFile.inDirectory(directory, fileName)
+    private var state: SkipMarkerState? = null
+
+    /** Подтверждённые маркеры. */
+    fun read(): List<SkippedMarker> = state().read()
+
+    /** Есть ли уже какой-либо snapshot на диске (для решения о legacy-импорте). */
+    fun exists(): Boolean = file.exists()
+
+    /** Идемпотентно добавить маркер; `false` — запись не подтверждена или лимит занят. */
+    fun add(marker: SkippedMarker): Boolean = state().add(marker) { file.write(it) }
+
+    /** Удалить ровно одну пару; `false` — запись не подтверждена. */
+    fun remove(alarmId: Long, triggerAtMillis: Long): Boolean =
+        state().remove(alarmId, triggerAtMillis) { file.write(it) }
+
+    /** Удалить прошедшие маркеры; `false` — запись не подтверждена. */
+    fun removeOlderThan(cutoffMillis: Long): Boolean =
+        state().removeOlderThan(cutoffMillis) { file.write(it) }
+
+    /** Перезаписать маркеры целиком; `false` — запись не подтверждена. */
+    fun write(markers: List<SkippedMarker>): Boolean =
+        state().write(markers) { file.write(it) }
+
+    private fun state(): SkipMarkerState =
+        state ?: SkipMarkerState(maxMarkers, file.read().markers).also { state = it }
 }
