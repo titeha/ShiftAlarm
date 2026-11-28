@@ -46,12 +46,18 @@ object AlarmFireValidator {
    * гонка «skip записан, firing доставлен до cancel» всё ещё прозвонит). Сверка точная: и
    * запись skip, и firing несут одно и то же время звонка, посчитанное одним движком. По
    * умолчанию пусто (сохраняет прежнее поведение).
+   *
+   * A3.4 (C2): [nowMillis] — текущее время; срабатывание старше окна
+   * [FiringPolicy.FRESHNESS_WINDOW_MS] от своей идентичности отклоняется как истекшее. Это же
+   * окно действует в locked-пути и служит границей безопасной очистки маркеров, поэтому здесь
+   * нельзя заменять его на «время доставки» или на «прошло 30 минут от now».
    */
   fun shouldStartRinging(
     alarm: AlarmEntity,
     periods: List<AlarmPeriod>,
     overrides: List<ScheduleOverrides.DayOverride>,
     scheduledTriggerAtMillis: Long,
+    nowMillis: Long,
     zoneId: ZoneId = ZoneId.systemDefault(),
     tolerance: Duration = DefaultTolerance,
     globalWeek: WorkWeek = CountryProfile.RU.standardWeek,
@@ -73,6 +79,14 @@ object AlarmFireValidator {
     // AlarmTimes.next всё ещё считает его ближайшим (skip уже записан, а системный firing ещё не
     // отменён). Сверка идёт по точному epoch-времени звонка — так же, как в skip-store и DE-плане.
     if (scheduledTriggerAtMillis in skippedMillis) {
+      return false
+    }
+
+    // A3.4 (C2): единое окно актуальности — то же, что в locked-пути и в очистке маркеров.
+    // Без него поздняя доставка старого срабатывания проходит identity-проверку ниже: расписание
+    // всё ещё считает своё прошлое T своим срабатыванием (`next(from = T − tolerance) == T`)
+    // — это identity, а не свежесть.
+    if (FiringPolicy.isExpired(scheduledTriggerAtMillis, nowMillis)) {
       return false
     }
 

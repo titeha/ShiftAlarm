@@ -79,7 +79,7 @@ object AlarmScheduler {
   private const val SCHEDULED_REPEAT_WINDOW_MS = 10L * 60 * 1000
 
   /** Грейс для перевыставления просроченного за время ребута звонка при locked boot (мс). */
-  private const val LOCKED_BOOT_OVERDUE_GRACE_MS = 30L * 60L * 1000L
+  private const val LOCKED_BOOT_OVERDUE_GRACE_MS = FiringPolicy.FRESHNESS_WINDOW_MS
 
   /**
    * Запланировать, подгрузив периоды отпуска и правки календаря из репозитория.
@@ -433,8 +433,17 @@ object AlarmScheduler {
    * отсутствия разрешения на точные будильники (`SecurityException`, API 31-32) — тогда планировщик
    * не роняем (готовность уже ведёт в настройки), а событие фиксирует вызывающий код (журналом,
    * который недоступен при locked boot). true — сигнал поставлен.
+   *
+   * A3.4 (C2): [identityAtMillis] — исходное T события, оно уходит в extra и не меняется, даже если
+   * сигнал ставится «на сейчас» (просроченная запись при locked rearm). Так маркер на T продолжает
+   * совпадать с доставкой.
    */
-  fun scheduleAt(context: Context, alarmId: Long, triggerAtMillis: Long): Boolean {
+  fun scheduleAt(
+    context: Context,
+    alarmId: Long,
+    triggerAtMillis: Long,
+    identityAtMillis: Long = triggerAtMillis,
+  ): Boolean {
     val alarmManager = context.getSystemService(AlarmManager::class.java)
 
     val show = PendingIntent.getActivity(
@@ -452,7 +461,7 @@ object AlarmScheduler {
         firePendingIntent(
           context = context,
           alarmId = alarmId,
-          triggerAtMillis = triggerAtMillis
+          triggerAtMillis = identityAtMillis
         )
       )
       true
@@ -716,7 +725,9 @@ object AlarmScheduler {
         scheduleAt(
           context = context,
           alarmId = alarmId,
-          triggerAtMillis = maxOf(candidate.triggerAtMillis, now)
+          triggerAtMillis = FiringPolicy.rearmDeliveryMillis(candidate.triggerAtMillis, now),
+          // A3.4 (C2 §3.2): идентичность события — исходное T, а не время перевыставления.
+          identityAtMillis = candidate.triggerAtMillis,
         )
       }
 

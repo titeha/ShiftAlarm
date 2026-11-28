@@ -121,6 +121,7 @@ class AlarmReceiver : BroadcastReceiver() {
       periods = periods,
       overrides = overrides,
       scheduledTriggerAtMillis = scheduledTriggerAtMillis,
+      nowMillis = nowMillis,
       globalWeek = SettingsStore(context).globalWorkWeek(),
       skippedMillis = skippedMillis,
     )
@@ -129,6 +130,8 @@ class AlarmReceiver : BroadcastReceiver() {
       val reason = when {
         !alarm.enabled -> "будильник выключен"
         scheduledTriggerAtMillis in skippedMillis -> "пропущено из плашки"
+        FiringPolicy.isExpired(scheduledTriggerAtMillis, nowMillis) ->
+          "истекло — позже окна актуальности"
         else -> "устаревшее срабатывание"
       }
       AlarmEventLog(context).record(
@@ -144,9 +147,6 @@ class AlarmReceiver : BroadcastReceiver() {
       return
     }
 
-    AlarmEventLog(context).record(
-      AlarmEventType.FIRED, "id=$alarmId «${alarm.label}»", nowMillis
-    )
     // AUD-11 (R-03): убираем РОВНО сработавшую запись, СОХРАНЯЯ будущие записи плана. Для
     // повторяющегося будильника СРАЗУ (до AlarmService.start и до Room-перепланирования) ставим
     // следующее срабатывание из кэша — это recovery-план, если процесс/устройство оборвётся до
@@ -158,6 +158,23 @@ class AlarmReceiver : BroadcastReceiver() {
     if (repeating) {
       AlarmScheduler.scheduleNextFromCache(context, alarmId, nowMillis)
     }
+
+    // A3.4 (C1 §5.1): последняя проверка маркера непосредственно перед стартом звонка. Между ней и
+    // AlarmService.start нет suspend-точек, поэтому окно «сняли из плашки, пока шла проверка»
+    // сводится к минимуму. CE-зеркало здесь не читаем: DE-маркер — recovery authority и пишется
+    // первым; синхронное чтение CE потребовало бы suspend прямо перед стартом.
+    if (markerAppearedSinceCheck(context, alarmId, scheduledTriggerAtMillis)) {
+      AlarmEventLog(context).record(
+        AlarmEventType.SKIPPED,
+        "id=$alarmId (снято из плашки во время проверки)",
+        System.currentTimeMillis(),
+      )
+      return
+    }
+
+    AlarmEventLog(context).record(
+      AlarmEventType.FIRED, "id=$alarmId «${alarm.label}»", nowMillis
+    )
 
     AlarmService.start(context, alarm.id, alarm.label, firedAtMillis)
 
@@ -188,25 +205,25 @@ class AlarmReceiver : BroadcastReceiver() {
     scheduledTriggerAtMillis: Long
   ) {
     val now = System.currentTimeMillis()
+    val legacy = scheduledTriggerAtMillis == AlarmScheduler.NO_TRIGGER_AT_MILLIS
+    val store = DirectBootAlarmStore(context)
 
-    // Просроченный сверх грейса (ребут занял слишком долго или звонок давний) — не звоним;
-    // пропуск зафиксирует сверка при разблокировке / детект пропуска.
-    if (scheduledTriggerAtMillis != AlarmScheduler.NO_TRIGGER_AT_MILLIS &&
-      scheduledTriggerAtMillis < now - LOCKED_OVERDUE_GRACE_MS
-    ) {
-      Log.w(TAG, "Locked: срабатывание id=$alarmId просрочено сверх грейса — не звоним")
+    // A3.4 (D1/D3): то же окно актуальности, что и в unlocked-ветке. Просроченное сверх окна
+    // срабатывание (ребут занял слишком долго или звонок давний) не звоним; ровно эту запись убираем,
+    // чтобы она не стала ложной карточкой «пропущен» (то же рассуждение, что AUD-11 в unlocked-пути).
+    if (FiringPolicy.isExpired(scheduledTriggerAtMillis, now)) {
+      Log.w(TAG, "Locked: срабатывание id=$alarmId просрочено сверх окна актуальности — не звоним")
       DirectBootEventBuffer(context).add(
-        AlarmEventType.SKIPPED.name, "id=$alarmId просрочено сверх грейса (locked)", now
+        AlarmEventType.SKIPPED.name, "id=$alarmId просрочено сверх окна актуальности (locked)", now
       )
+      store.removeFired(alarmId, scheduledTriggerAtMillis)
       return
     }
-
-    val store = DirectBootAlarmStore(context)
 
     // A3: совпавший DE skip-маркер — пользователь снял это срабатывание из плашки (пропуск
     // повторяющегося A3.2 или завершение разового A3.3, Q1): не звоним, убираем ровно firing T из
     // DE-плана и ставим следующее допустимое срабатывание (без Room).
-    if (scheduledTriggerAtMillis != AlarmScheduler.NO_TRIGGER_AT_MILLIS &&
+    if (!legacy &&
       store.readSkipped().any { it.alarmId == alarmId && it.triggerAtMillis == scheduledTriggerAtMillis }
     ) {
       Log.i(TAG, "Locked: срабатывание id=$alarmId снято пользователем (DE-маркер)")
@@ -218,7 +235,18 @@ class AlarmReceiver : BroadcastReceiver() {
       return
     }
 
-    val entry = store.read().firstOrNull { it.alarmId == alarmId }
+    // A3.4 (D2): срабатывание должно быть тем, что актуальный DE-план ещё ожидает. Пустой или
+    // нечитаемый план — «не знаем» (fail-open): сбой кэша не должен глушить настоящий звонок.
+    val plan = store.read()
+    if (!legacy && !FiringPolicy.planAdmits(plan, alarmId, scheduledTriggerAtMillis)) {
+      Log.w(TAG, "Locked: срабатывания id=$alarmId нет в актуальном DE-плане — не звоним")
+      DirectBootEventBuffer(context).add(
+        AlarmEventType.SKIPPED.name, "id=$alarmId отсутствует в актуальном DE-плане (locked)", now
+      )
+      return
+    }
+
+    val entry = plan.firstOrNull { it.alarmId == alarmId }
     val label = entry?.label.orEmpty()
 
     Log.i(TAG, "Locked: звоним по RingCache id=$alarmId")
@@ -241,6 +269,19 @@ class AlarmReceiver : BroadcastReceiver() {
     }
     AlarmService.start(context, alarmId, label, scheduledTriggerAtMillis)
   }
+
+  /**
+   * A3.4 (C1 §5.1): появился ли DE-маркер для этого срабатывания после первой проверки. Вызывается
+   * непосредственно перед стартом звонка: между проверкой и `AlarmService.start` нет suspend-точек.
+   * Legacy-intent (идентичность неизвестна) не проверяем — сверять не с чем.
+   */
+  private fun markerAppearedSinceCheck(
+    context: Context,
+    alarmId: Long,
+    scheduledTriggerAtMillis: Long,
+  ): Boolean = scheduledTriggerAtMillis > 0 &&
+    DirectBootAlarmStore(context).readSkipped()
+      .any { it.alarmId == alarmId && it.triggerAtMillis == scheduledTriggerAtMillis }
 
   private suspend fun periodsFor(
     repo: AlarmRepository,
@@ -299,8 +340,5 @@ class AlarmReceiver : BroadcastReceiver() {
 
   private companion object {
     const val TAG = "AlarmReceiver"
-
-    /** Грейс для просроченного (за время ребута) звонка при locked boot: в пределах — звоним. */
-    const val LOCKED_OVERDUE_GRACE_MS = 30L * 60L * 1000L
   }
 }

@@ -52,6 +52,7 @@ class AlarmFireValidatorSkipTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = millis(at(7, 0)),
+      nowMillis = millis(at(7, 0)),
       zoneId = zoneId,
       skippedMillis = skipped
     )
@@ -73,6 +74,7 @@ class AlarmFireValidatorSkipTest {
         periods = emptyList(),
         overrides = emptyList(),
         scheduledTriggerAtMillis = millis(at(7, 0)),
+        nowMillis = millis(at(7, 0)),
         zoneId = zoneId,
         skippedMillis = skipped
       )
@@ -89,6 +91,7 @@ class AlarmFireValidatorSkipTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = millis(at(7, 0)),
+      nowMillis = millis(at(7, 0)),
       zoneId = zoneId,
       skippedMillis = skipped
     )
@@ -103,6 +106,7 @@ class AlarmFireValidatorSkipTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = millis(at(7, 0)),
+      nowMillis = millis(at(7, 0)),
       zoneId = zoneId,
       skippedMillis = emptySet()
     )
@@ -119,6 +123,7 @@ class AlarmFireValidatorSkipTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = millis(at(7, 0)),
+      nowMillis = millis(at(7, 0)),
       zoneId = zoneId,
       skippedMillis = skipped
     )
