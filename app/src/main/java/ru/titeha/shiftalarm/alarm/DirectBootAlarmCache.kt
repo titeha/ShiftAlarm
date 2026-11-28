@@ -425,9 +425,21 @@ class DirectBootAlarmStore(context: Context) {
         // AUD-14 (R-06): явный commit() — результат проверяется, чтобы не выдать «сохранено»
         // при отказе записи (KTX edit(commit = true) возвращает Unit).
         val ok = prefs.edit().putString(KEY, DirectBootAlarmCacheCodec.encode(alarms)).commit()
+        // A3.4 (R-C4-1): commit=false уже изменил prefs В ПАМЯТИ — подтверждённость плана
+        // запоминаем отдельно, иначе уборка маркеров опёрлась бы на план, которого нет на диске.
+        planState.onWrite(ok)
         if (!ok) Log.w(TAG, "DirectBootAlarmStore: план срабатываний не записан (commit=false)")
         return ok
     }
+
+    /**
+     * A3.4 (R-C4-1): можно ли доверять плану в памяти как подтверждённому.
+     *
+     * `true` — план либо ещё не писали в этом процессе (память загружена с диска), либо последняя
+     * запись подтверждена. `false` — последняя запись плана не подтвердилась: память могла разойтись
+     * с диском, и уборка маркеров по такому плану запрещена (после ребута диск вернёт прежний план).
+     */
+    fun planConfirmed(): Boolean = synchronized(LOCK) { planState.isConfirmed }
 
     private fun readSnoozesLocked(): List<CachedAlarm> = decodeLocked(KEY_SNOOZE)
 
@@ -500,5 +512,8 @@ class DirectBootAlarmStore(context: Context) {
          * [DirectBootAlarmStore] (receiver/scheduler/UI создают их много). Синхронизация — под [LOCK].
          */
         private var sharedSkipStore: DirectBootSkipStore? = null
+
+        /** A3.4 (R-C4-1): подтверждённость плана в памяти процесса (общая для всех экземпляров). */
+        private val planState = PlanWriteState()
     }
 }

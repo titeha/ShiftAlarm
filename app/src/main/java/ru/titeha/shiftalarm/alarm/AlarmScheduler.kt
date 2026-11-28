@@ -687,10 +687,10 @@ object AlarmScheduler {
           )
         }
       }
-      // A3.4 (C3+C4): порядок «сначала план, потом маркер». Уборка идёт только после подтверждённой
-      // записи плана и не чаще раза в сутки; при `saved == false` вернётся PlanNotSaved и ничего не
-      // тронется (ни маркеры, ни отметка).
-      maintenanceLocked(context = context, repo = repo, planConfirmed = saved, force = false)
+      // A3.4 (C3+C4): порядок «сначала план, потом маркер». Обслуживание проверяет подтверждённость
+      // плана само (`DirectBootAlarmStore.planConfirmed`), поэтому после `saved == false` вернётся
+      // PlanNotSaved и ничего не тронется (ни маркеры, ни отметка).
+      maintenanceLocked(context = context, repo = repo, force = false)
     }
   }
 
@@ -708,9 +708,10 @@ object AlarmScheduler {
     repo: AlarmRepository,
     force: Boolean = true,
   ): MaintenanceOutcome = PLAN_MUTEX.withLock {
-    // План не переписываем: уборка идёт по последнему подтверждённому плану на диске, иначе
-    // пришлось бы вызывать reschedule (и его побочные эффекты для плашки).
-    maintenanceLocked(context = context, repo = repo, planConfirmed = true, force = force)
+    // План не переписываем (это потянуло бы reschedule и снятие плашки). Подтверждённость плана в
+    // памяти проверяет сама уборка (R-C4-1): если последняя запись плана не подтвердилась, вернётся
+    // PlanNotSaved и ничего не будет удалено — «в памяти без T, на диске с T» больше не опасно.
+    maintenanceLocked(context = context, repo = repo, force = force)
   }
 
   /**
@@ -724,7 +725,6 @@ object AlarmScheduler {
   private suspend fun maintenanceLocked(
     context: Context,
     repo: AlarmRepository,
-    planConfirmed: Boolean,
     force: Boolean,
   ): MaintenanceOutcome {
     val store = DirectBootAlarmStore(context)
@@ -732,7 +732,8 @@ object AlarmScheduler {
     val outcome = runMaintenance(
       nowMillis = now,
       stampMillis = store.readMaintenanceStamp(),
-      planConfirmed = planConfirmed,
+      // R-C4-1: не константа, а проверенный факт «план в памяти подтверждён записью на диск».
+      planConfirmed = store.planConfirmed(),
       readParentIds = {
         try {
           repo.allAlarmIds()
