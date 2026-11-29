@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.titeha.shiftalarm.alarm.AlarmScheduler
 import ru.titeha.shiftalarm.alarm.DirectBootAlarmStore
 import ru.titeha.shiftalarm.alarm.RingSessionController
@@ -495,26 +496,13 @@ class AlarmListViewModel(
      * или перепланирования видна пользователю и не превращается в «сохранено/успешно».
      */
     fun applyWorkWeek(preset: WorkWeekPreset, customMask: Int) = viewModelScope.launch {
-        try {
-            SettingsStore(context()).setWorkWeek(preset, customMask)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            Log.e(TAG, "Не удалось сохранить рабочую неделю ${preset.name}", error)
-            _userMessages.send(WORK_WEEK_NOT_SAVED)
-            return@launch
-        }
-
-        val failedCount = try {
-            AlarmScheduler.rescheduleAll(context(), repo).failedCount
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            Log.e(TAG, "Рабочая неделя: перепланирование не выполнено", error)
-            null
-        }
-
-        _userMessages.send(workWeekMessage(preset.title, failedCount))
+        val message = updateWorkWeek(
+            title = preset.title,
+            save = { withContext(Dispatchers.IO) { SettingsStore(context()).setWorkWeek(preset, customMask) } },
+            reschedule = { AlarmScheduler.rescheduleAll(context(), repo).failedCount },
+            onError = { Log.e(TAG, "Не удалось применить рабочую неделю", it) },
+        )
+        _userMessages.send(message)
     }
 
     /**

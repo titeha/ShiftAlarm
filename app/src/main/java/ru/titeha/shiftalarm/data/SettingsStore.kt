@@ -130,14 +130,12 @@ class SettingsStore(context: Context) {
   fun workWeekCustomMask(): Int = alarmPrefs.getInt(KEY_WORK_WEEK_CUSTOM_MASK, 0)
 
   /**
-   * Записать глобальную рабочую неделю (TC04). Настройка влияет на следующий звонок —
-   * вызывающий код обязан перепланировать будильники после записи (см.
-   * `AlarmListViewModel.applyWorkWeek`).
+   * Записать глобальную рабочую неделю. Возвращает true только после подтверждённого commit().
    */
-  fun setWorkWeek(preset: WorkWeekPreset, customMask: Int) = alarmPrefs.edit()
+  fun setWorkWeek(preset: WorkWeekPreset, customMask: Int): Boolean = alarmPrefs.edit()
     .putString(KEY_WORK_WEEK_PRESET, preset.name)
     .putInt(KEY_WORK_WEEK_CUSTOM_MASK, customMask)
-    .apply()
+    .commit()
 
   /** Нейминг пары учебных недель (вуз, чёт/нечёт). По умолчанию «Нечётная/Чётная». */
   fun weekPairNaming(): WeekPairNaming = runCatching {
