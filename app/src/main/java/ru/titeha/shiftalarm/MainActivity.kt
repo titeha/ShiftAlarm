@@ -35,15 +35,19 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -732,44 +736,11 @@ private fun AlarmRow(
         }
       )
     } else {
-      AlertDialog(
-        onDismissRequest = { offConfirm = null },
-        title = { Text("Отключить будильник?") },
-        text = {
-          // Три выбора столбцом: при крупном шрифте ряд из трёх кнопок становится нечитаемым.
-          Column {
-            val skipAt = confirm.skipAtMillis
-            val skipTime = confirm.skipTimeText
-            if (skipAt != null && skipTime != null) {
-              Text(
-                "Пропустить можно только ближайший звонок: $skipTime. " +
-                  "Расписание продолжит работать."
-              )
-            } else {
-              Text(
-                confirm.skipUnavailableReason
-                  ?: "Ближайший звонок неизвестен — пропуск недоступен."
-              )
-            }
-            Spacer(Modifier.height(8.dp))
-            TextButton(
-              onClick = { skipAt?.let { at -> offConfirm = null; onSkipNext(at) } },
-              enabled = skipAt != null,
-              modifier = Modifier.fillMaxWidth()
-            ) {
-              Text("Пропустить следующий звонок")
-            }
-            TextButton(
-              onClick = { offConfirm = null; onToggle(false) },
-              modifier = Modifier.fillMaxWidth()
-            ) {
-              Text("Выключить до включения вручную")
-            }
-          }
-        },
-        confirmButton = {
-          TextButton(onClick = { offConfirm = null }) { Text("Отмена") }
-        }
+      RecurringOffDialog(
+        confirm = confirm,
+        onSkip = { at -> offConfirm = null; onSkipNext(at) },
+        onDisable = { offConfirm = null; onToggle(false) },
+        onCancel = { offConfirm = null }
       )
     }
   }
@@ -786,6 +757,65 @@ private fun AlarmRow(
         TextButton(onClick = { confirmDelete = false }) { Text("Отмена") }
       }
     )
+  }
+}
+
+/**
+ * P2: три равнозначных выбора при выключении повторяющегося будильника.
+ *
+ * Кнопки с рамкой, одинаковая ширина и один столбец: так они читаются как три варианта одного
+ * решения, а при крупном шрифте не превращаются в нечитабельный ряд и не разъезжаются по краям.
+ * [confirm] — снимок из момента открытия диалога: T не пересчитывается под пользователем.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RecurringOffDialog(
+  confirm: OffConfirm,
+  onSkip: (Long) -> Unit,
+  onDisable: () -> Unit,
+  onCancel: () -> Unit
+) {
+  val skipAt = confirm.skipAtMillis
+  BasicAlertDialog(onDismissRequest = onCancel) {
+    Surface(
+      shape = MaterialTheme.shapes.extraLarge,
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      tonalElevation = 6.dp
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 24.dp, vertical = 20.dp)
+      ) {
+        Text("Отключить будильник?", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(10.dp))
+        Text(
+          if (skipAt != null) {
+            "Ближайший звонок: ${confirm.skipTimeText}. Расписание продолжит работать."
+          } else {
+            confirm.skipUnavailableReason
+              ?: "Ближайший звонок неизвестен — выключить его нельзя."
+          },
+          style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(18.dp))
+        OutlinedButton(
+          onClick = { skipAt?.let(onSkip) },
+          enabled = skipAt != null,
+          modifier = Modifier.fillMaxWidth()
+        ) { Text("Выключить этот звонок") }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+          onClick = onDisable,
+          modifier = Modifier.fillMaxWidth()
+        ) { Text("Выключить совсем") }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+          onClick = onCancel,
+          modifier = Modifier.fillMaxWidth()
+        ) { Text("Отмена") }
+      }
+    }
   }
 }
 

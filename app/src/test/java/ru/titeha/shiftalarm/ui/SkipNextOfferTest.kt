@@ -62,7 +62,7 @@ class SkipNextOfferTest {
     val offer = skipNextOffer(recurring(), next, loaded, today, laterMillis)
 
     assertFalse(offer.available)
-    assertEquals("Ближайший звонок неизвестен — пропуск недоступен.", offer.unavailableReason)
+    assertEquals("Ближайший звонок неизвестен — выключить его нельзя.", offer.unavailableReason)
     assertNull(offer.timeText)
   }
 
@@ -71,7 +71,7 @@ class SkipNextOfferTest {
     val offer = skipNextOffer(recurring(), null, loaded, today, nowMillis)
 
     assertFalse(offer.available)
-    assertEquals("Ближайший звонок неизвестен — пропуск недоступен.", offer.unavailableReason)
+    assertEquals("Ближайший звонок неизвестен — выключить его нельзя.", offer.unavailableReason)
   }
 
   @Test
@@ -81,7 +81,7 @@ class SkipNextOfferTest {
     val offer = skipNextOffer(recurring(), next, SkippedMarkersSnapshot.Loading, today, nowMillis)
 
     assertFalse(offer.available)
-    assertEquals("Пропуски ещё загружаются — попробуйте через секунду.", offer.unavailableReason)
+    assertEquals("Данные о звонках ещё загружаются — попробуйте через секунду.", offer.unavailableReason)
   }
 
   @Test
@@ -92,7 +92,7 @@ class SkipNextOfferTest {
       skipNextOffer(recurring(), next, SkippedMarkersSnapshot.Unavailable, today, nowMillis)
 
     assertFalse(offer.available)
-    assertEquals("Не удалось прочитать пропуски — пропуск недоступен.", offer.unavailableReason)
+    assertEquals("Не удалось прочитать данные о звонках — выключить ближайший нельзя.", offer.unavailableReason)
   }
 
   @Test
@@ -117,7 +117,7 @@ class SkipNextOfferTest {
 
     assertFalse(offer.available)
     assertEquals(
-      "Разовый будильник выключается целиком — пропускать нечего.",
+      "Разовый будильник выключается только целиком.",
       offer.unavailableReason,
     )
   }

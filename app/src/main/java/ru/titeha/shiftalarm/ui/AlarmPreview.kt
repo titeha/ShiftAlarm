@@ -123,16 +123,16 @@ internal fun skipNextOffer(
 ): SkipNextOffer {
     if (AlarmTimes.isOneShot(alarm)) {
         return SkipNextOffer(
-            unavailableReason = "Разовый будильник выключается целиком — пропускать нечего."
+            unavailableReason = "Разовый будильник выключается только целиком."
         )
     }
     when (markers) {
         SkippedMarkersSnapshot.Loading -> return SkipNextOffer(
-            unavailableReason = "Пропуски ещё загружаются — попробуйте через секунду."
+            unavailableReason = "Данные о звонках ещё загружаются — попробуйте через секунду."
         )
 
         SkippedMarkersSnapshot.Unavailable -> return SkipNextOffer(
-            unavailableReason = "Не удалось прочитать пропуски — пропуск недоступен."
+            unavailableReason = "Не удалось прочитать данные о звонках — выключить ближайший нельзя."
         )
 
         is SkippedMarkersSnapshot.Loaded -> Unit
@@ -141,7 +141,7 @@ internal fun skipNextOffer(
         ?.takeIf { AlarmInstant.epochMilli(it) > wallNowMillis }
         ?.let { AlarmInstant.epochMilli(it) }
         ?: return SkipNextOffer(
-            unavailableReason = "Ближайший звонок неизвестен — пропуск недоступен."
+            unavailableReason = "Ближайший звонок неизвестен — выключить его нельзя."
         )
     return SkipNextOffer(
         triggerAtMillis = atMillis,

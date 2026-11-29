@@ -122,39 +122,39 @@ internal const val RESCHEDULE_INCOMPLETE =
 internal fun skipNextMessage(result: SkipNextResult): String? = when (result) {
     is SkipNextResult.Accepted -> when {
         result.rescheduleFailed && result.ceMirrorFailed ->
-            "Звонок пропущен, но зеркало и перепланирование не удались — проверьте «след:»"
+            "Ближайший звонок выключен, но зеркало и перепланирование не удались — проверьте «след:»"
 
         result.rescheduleFailed ->
-            "Звонок пропущен, но системный сигнал не перепланирован — проверьте «след:»"
+            "Ближайший звонок выключен, но системный сигнал не перепланирован — проверьте «след:»"
 
         result.ceMirrorFailed ->
-            "Звонок пропущен; зеркало записи обновится после разблокировки"
+            "Ближайший звонок выключен; зеркало записи обновится после разблокировки"
 
         else -> null
     }
 
     is SkipNextResult.AlreadySkipped ->
-        "Этот звонок уже пропущен — второй раз не пропускаем"
+        "Этот звонок уже выключен — второй раз не выключаем"
 
     is SkipNextResult.Stale -> when (result.reason) {
-        SkipStaleReason.AlarmMissing -> "Будильник уже удалён — пропускать нечего"
+        SkipStaleReason.AlarmMissing -> "Будильник уже удалён — выключать нечего"
 
         SkipStaleReason.AlarmDisabled -> "Будильник уже выключен"
 
-        SkipStaleReason.OneShot -> "Разовый будильник пропускается только выключением"
+        SkipStaleReason.OneShot -> "Разовый будильник выключается только целиком"
 
         SkipStaleReason.NextMoved ->
             "Расписание изменилось — откройте диалог снова и выберите новый звонок"
 
-        SkipStaleReason.NextUnavailable -> "Ближайший звонок неизвестен — пропуск не применён"
+        SkipStaleReason.NextUnavailable -> "Ближайший звонок неизвестен — ничего не изменено"
     }
 
     is SkipNextResult.DeRefused -> when (result.marker) {
         MarkerAddResult.LimitReached ->
-            "Не удалось пропустить: хранилище пропусков заполнено"
+            "Не удалось выключить ближайший звонок: хранилище заполнено"
 
         MarkerAddResult.WriteFailed ->
-            "Не удалось пропустить: запись не подтверждена — будильник не изменён"
+            "Не удалось выключить ближайший звонок: запись не подтверждена — будильник не изменён"
 
         MarkerAddResult.Added -> null // недостижимо: Added означает принято
     }

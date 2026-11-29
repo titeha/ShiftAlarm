@@ -25,15 +25,15 @@ class SkipNextMessageTest {
   @Test
   fun `ошибки зеркала и перепланирования называются отдельно`() {
     assertEquals(
-      "Звонок пропущен, но системный сигнал не перепланирован — проверьте «след:»",
+      "Ближайший звонок выключен, но системный сигнал не перепланирован — проверьте «след:»",
       skipNextMessage(SkipNextResult.Accepted(request, rescheduleFailed = true)),
     )
     assertEquals(
-      "Звонок пропущен; зеркало записи обновится после разблокировки",
+      "Ближайший звонок выключен; зеркало записи обновится после разблокировки",
       skipNextMessage(SkipNextResult.Accepted(request, ceMirrorFailed = true)),
     )
     assertEquals(
-      "Звонок пропущен, но зеркало и перепланирование не удались — проверьте «след:»",
+      "Ближайший звонок выключен, но зеркало и перепланирование не удались — проверьте «след:»",
       skipNextMessage(
         SkipNextResult.Accepted(request, ceMirrorFailed = true, rescheduleFailed = true)
       ),
@@ -43,7 +43,7 @@ class SkipNextMessageTest {
   @Test
   fun `повтор подтверждения объясняется как повтор`() {
     assertEquals(
-      "Этот звонок уже пропущен — второй раз не пропускаем",
+      "Этот звонок уже выключен — второй раз не выключаем",
       skipNextMessage(SkipNextResult.AlreadySkipped(request)),
     )
   }
@@ -59,11 +59,11 @@ class SkipNextMessageTest {
   @Test
   fun `отказ DE различает заполненное хранилище и неподтверждённую запись`() {
     assertEquals(
-      "Не удалось пропустить: хранилище пропусков заполнено",
+      "Не удалось выключить ближайший звонок: хранилище заполнено",
       skipNextMessage(SkipNextResult.DeRefused(request, MarkerAddResult.LimitReached)),
     )
     assertEquals(
-      "Не удалось пропустить: запись не подтверждена — будильник не изменён",
+      "Не удалось выключить ближайший звонок: запись не подтверждена — будильник не изменён",
       skipNextMessage(SkipNextResult.DeRefused(request, MarkerAddResult.WriteFailed)),
     )
   }
