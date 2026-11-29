@@ -17,7 +17,8 @@ description: Подключение к телефону владельца по 
   калечатся в `C:/Program Files/Git/sdcard/...`.
 - Готовый враппер (сам ставит и путь, и переменную): `bash scripts/phone.sh <команда>` рядом с этим
   файлом. Запускать именно через `bash`: бит исполнения Git на Windows не хранит (`core.filemode=false`),
-  после клонирования файл может быть без `+x`.
+  после клонирования файл может быть без `+x`. Пакет и путь к APK переопределяются переменными
+  `PKG` и `APK_DEFAULT`; команда `start` сама спрашивает launcher-activity у системы.
   Команды: `devices | install [apk] | start | stop | dump [file] | shot <file> |
   prefs [de|ce] | logcat | fatal | logcat-pkg | back | tap X Y | swipe X1 Y1 X2 Y2 [ms] |
   shell '<cmd>'.

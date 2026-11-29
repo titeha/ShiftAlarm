@@ -16,8 +16,8 @@
 set -euo pipefail
 
 ADB="${ADB:-C:/Android/Sdk/platform-tools/adb.exe}"
-PKG=ru.titeha.shiftalarm
-APK_DEFAULT=app/build/outputs/apk/debug/app-debug.apk
+PKG="${PKG:-ru.titeha.shiftalarm}"
+APK_DEFAULT="${APK_DEFAULT:-app/build/outputs/apk/debug/app-debug.apk}"
 export MSYS_NO_PATHCONV=1
 
 if [ ! -x "$ADB" ]; then
@@ -51,8 +51,12 @@ case "$cmd" in
     need_device
     "$ADB" shell am force-stop "$PKG"
     sleep 1
-    "$ADB" shell am start -n "$PKG/.MainActivity" >/dev/null
-    echo "Запущено. Пауза 6-10 с перед дампом." ;;
+    act="$("$ADB" shell cmd package resolve-activity --brief "$PKG" 2>/dev/null | tr -d '\r' | tail -1 || true)"
+    case "$act" in
+      ""|*"No activity"*) act="$PKG/.MainActivity" ;;
+    esac
+    "$ADB" shell am start -n "$act" >/dev/null
+    echo "Запущено: $act. Пауза 6-10 с перед дампом." ;;
   stop) need_device; "$ADB" shell am force-stop "$PKG"; echo "Остановлено." ;;
   back) need_device; "$ADB" shell input keyevent KEYCODE_BACK ;;
   tap)
