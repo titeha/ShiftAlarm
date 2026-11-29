@@ -323,12 +323,12 @@ class DirectBootAlarmStore(context: Context) {
     fun readSnoozes(): List<CachedAlarm> = synchronized(LOCK) { readSnoozesLocked() }
 
     /** Вставить/обновить снуз-звонок. AUD-3: RMW под общим замком, `commit()`. */
-    fun putSnooze(snooze: CachedAlarm) = synchronized(LOCK) {
+    fun putSnooze(snooze: CachedAlarm): Boolean = synchronized(LOCK) {
         writeSnoozesLocked(withSnooze(readSnoozesLocked(), snooze))
     }
 
     /** Убрать снуз-звонок. AUD-3: RMW под общим замком, `commit()`. */
-    fun removeSnooze(alarmId: Long) = synchronized(LOCK) {
+    fun removeSnooze(alarmId: Long): Boolean = synchronized(LOCK) {
         writeSnoozesLocked(withoutSnooze(readSnoozesLocked(), alarmId))
     }
 
@@ -480,8 +480,10 @@ class DirectBootAlarmStore(context: Context) {
 
     private fun readSnoozesLocked(): List<CachedAlarm> = decodeLocked(KEY_SNOOZE)
 
-    private fun writeSnoozesLocked(snoozes: List<CachedAlarm>) {
-        prefs.edit(commit = true) { putString(KEY_SNOOZE, DirectBootAlarmCacheCodec.encode(snoozes)) }
+    private fun writeSnoozesLocked(snoozes: List<CachedAlarm>): Boolean {
+        val ok = prefs.edit().putString(KEY_SNOOZE, DirectBootAlarmCacheCodec.encode(snoozes)).commit()
+        if (!ok) Log.w(TAG, "DirectBootAlarmStore: snooze cache not written (commit=false)")
+        return ok
     }
 
     private fun readMissedLocked(): List<CachedAlarm> = decodeLocked(KEY_MISSED)

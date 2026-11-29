@@ -57,15 +57,10 @@ object RingSessionController {
      * и плашка остаётся путём повтора (вместо «половина отложена, половина звонит»).
      */
     fun onSnoozePressedGroup(context: Context, members: List<RingGroupMember>): Boolean =
-        applyGroupEvent(context, members) { member ->
-            onSnoozePressed(context, member.alarmId, member.label)
-        }
+        applyGroupEvent(context, members, RingEvent.SnoozePressed)
 
-    /** A5: авто-перезвон по всей группе — та же согласованность, что и у ручного снуза. */
     fun onRingTimeoutGroup(context: Context, members: List<RingGroupMember>): Boolean =
-        applyGroupEvent(context, members) { member ->
-            onRingTimeout(context, member.alarmId, member.label)
-        }
+        applyGroupEvent(context, members, RingEvent.RingTimeout)
 
     /** Сколько снузов ещё доступно для будильника (для подписи «осталось N» и показа кнопки). */
     fun remainingSnoozes(context: Context, alarmId: Long): Int {
@@ -153,66 +148,59 @@ object RingSessionController {
      * A5: попытка события для всех участников группы с откатом при частичном отказе.
      *
      * Возвращает true, только если действие принято каждым участником; в этом случае (и только
-     * в нём) вызывающий глушит сигнал. Иначе успешные снузы откатываются: отменяется системный
-     * снуз и восстанавливается сессия, которая была до попытки. Откат идемпотентен, поэтому
-     * выполняется для всех участников: у отказавшего сессия уже не менялась.
+     * в нём) вызывающий глушит сигнал. Иначе пробуем снять снузы и восстановить сессии всех
+     * участников. Неподтверждённые отмены/записи перечисляются в ERROR; это компенсация,
+     * а не атомарная транзакция при process death. Побочные уведомления отложены до успеха.
      */
     private fun applyGroupEvent(
         context: Context,
         members: List<RingGroupMember>,
-        attempt: (RingGroupMember) -> Boolean,
+        event: RingEvent,
     ): Boolean {
         if (members.isEmpty()) return false
-
-        val store = RingSessionStore(context)
-        val previous = members.associate { it.alarmId to store.find(it.alarmId) }
-
-        val decision = attemptGroupSnooze(
-            members = members,
-            alarmIdOf = { it.alarmId },
-            attempt = attempt,
-        )
-        if (decision is GroupSnoozeDecision.StopRinging) return true
-
-        rollbackGroupSnooze(
-            context = context,
-            members = members,
-            previous = previous,
-            failedIds = (decision as GroupSnoozeDecision.RollBack).failedIds,
-        )
-        return false
-    }
-
-    /** A5: откат снузов группы и восстановление сессий — группа остаётся звонить целиком. */
-    private fun rollbackGroupSnooze(
-        context: Context,
-        members: List<RingGroupMember>,
-        previous: Map<Long, RingSessionState?>,
-        failedIds: List<Long>,
-    ) {
-        val store = RingSessionStore(context)
-        members.forEach { member ->
-            runCatching { AlarmScheduler.cancelSnooze(context, member.alarmId) }
-                .onFailure { error ->
-                    Log.w(TAG, "Групповой снуз: не удалось снять снуз id=${member.alarmId}", error)
-                }
-            val before = previous[member.alarmId]
-            if (before != null) {
-                store.put(before)
-            } else {
-                store.remove(member.alarmId)
+        return try {
+            val store = RingSessionStore(context)
+            val previous = members.associate { it.alarmId to store.find(it.alarmId) }
+            val now = System.currentTimeMillis()
+            val config = SettingsStore(context).ringConfig()
+            val plans = members.map { member ->
+                val state = previous[member.alarmId]
+                    ?: RingSessionState(member.alarmId, member.scheduledTriggerAtMillis)
+                RingSessionReducer.reduce(state, event, config, now)
             }
+            val result = executeGroupRing(
+                plans = plans,
+                schedule = { plan ->
+                    val action = plan.actions.filterIsInstance<RingAction.ScheduleSnooze>().firstOrNull()
+                    action == null || AlarmScheduler.scheduleSnoozeAt(
+                        context, plan.state.alarmId, action.atMillis,
+                        members.first { it.alarmId == plan.state.alarmId }.label,
+                    )
+                },
+                cancel = { AlarmScheduler.cancelSnooze(context, it) },
+                save = { store.put(it) },
+                remove = { store.remove(it) },
+                restore = { id -> previous[id]?.let { store.put(it) } ?: store.remove(id) },
+                publish = { plan ->
+                    val label = members.first { it.alarmId == plan.state.alarmId }.label
+                    plan.actions.forEach { action ->
+                        when (action) {
+                            RingAction.MarkMissed -> postMissedNotification(context, plan.state.alarmId, label)
+                            is RingAction.Journal -> journal(context, action.entry, plan.state.alarmId, now)
+                            else -> Unit
+                        }
+                    }
+                },
+            )
+            if (!result.accepted) {
+                writeJournal(context, AlarmEventType.ERROR,
+                    "Group snooze rejected: failed=${result.failedIds}; rollback unconfirmed=${result.rollbackFailedIds}; ringing continues", now)
+            }
+            result.accepted
+        } catch (error: Exception) {
+            Log.e(TAG, "Group snooze failed; ringing continues", error)
+            false
         }
-
-        // Записи SNOOZED попыток остаются в журнале как след события; явная строка фиксирует откат.
-        val rolledBackIds = members.map { it.alarmId }.filterNot { it in failedIds }
-        writeJournal(
-            context,
-            AlarmEventType.ERROR,
-            "групповой снуз: отказ у id=${failedIds.joinToString(",")}; " +
-                "откатаны снузы id=${rolledBackIds.joinToString(",")} — звонок продолжается",
-            System.currentTimeMillis(),
-        )
     }
 
     private fun journal(context: Context, entry: RingJournalEntry, alarmId: Long, nowMillis: Long) {

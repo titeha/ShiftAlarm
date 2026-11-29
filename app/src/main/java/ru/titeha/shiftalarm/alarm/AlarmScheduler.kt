@@ -596,23 +596,38 @@ object AlarmScheduler {
     val alarmManager = context.getSystemService(AlarmManager::class.java)
     val info = AlarmManager.AlarmClockInfo(atMillis, snoozeShowPendingIntent(context, alarmId))
 
-    return try {
-      alarmManager.setAlarmClock(info, snoozeFirePendingIntent(context, alarmId, atMillis, label))
-      DirectBootAlarmStore(context).putSnooze(
-        CachedAlarm(alarmId = alarmId, triggerAtMillis = atMillis, label = label)
-      )
-      true
-    } catch (error: SecurityException) {
-      Log.e(TAG, "Не удалось поставить снуз id=$alarmId: нет разрешения на точные будильники", error)
-      false
-    }
+    return confirmedSnooze(
+      schedule = {
+        alarmManager.setAlarmClock(info, snoozeFirePendingIntent(context, alarmId, atMillis, label))
+        true
+      },
+      persist = {
+        DirectBootAlarmStore(context).putSnooze(
+          CachedAlarm(alarmId = alarmId, triggerAtMillis = atMillis, label = label)
+        )
+      },
+      cleanup = { cancelSnooze(context, alarmId) },
+      cleanupFailed = { Log.e(TAG, "Снуз id=$alarmId отклонён; снятие не подтверждено") },
+    )
   }
 
-  /** Снять снуз-звонок будильника и убрать его из снуз-кэша. */
-  fun cancelSnooze(context: Context, alarmId: Long) {
-    context.getSystemService(AlarmManager::class.java)
-      .cancel(snoozeFirePendingIntent(context, alarmId, NO_TRIGGER_AT_MILLIS, ""))
-    DirectBootAlarmStore(context).removeSnooze(alarmId)
+  /** Both boundaries are attempted; false means cleanup is not confirmed. */
+  fun cancelSnooze(context: Context, alarmId: Long): Boolean {
+    val cancelled = try {
+      context.getSystemService(AlarmManager::class.java)
+        .cancel(snoozeFirePendingIntent(context, alarmId, NO_TRIGGER_AT_MILLIS, ""))
+      true
+    } catch (error: Exception) {
+      Log.e(TAG, "Не удалось отменить снуз id=$alarmId", error)
+      false
+    }
+    val removed = try {
+      DirectBootAlarmStore(context).removeSnooze(alarmId)
+    } catch (error: Exception) {
+      Log.e(TAG, "Не удалось удалить DE снуз id=$alarmId", error)
+      false
+    }
+    return cancelled && removed
   }
 
   /**
