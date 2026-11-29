@@ -78,6 +78,7 @@ import ru.titeha.shiftalarm.ui.AlarmEditorScreen
 import ru.titeha.shiftalarm.ui.AlarmListViewModel
 import ru.titeha.shiftalarm.alarm.CachedAlarm
 import ru.titeha.shiftalarm.alarm.DirectBootAlarmStore
+import ru.titeha.shiftalarm.alarm.SkippedMarkersSnapshot
 import ru.titeha.shiftalarm.alarm.VendorSetup
 import ru.titeha.shiftalarm.ui.AlarmReadinessBanner
 import ru.titeha.shiftalarm.ui.GreetingCard
@@ -88,6 +89,8 @@ import ru.titeha.shiftalarm.ui.AlarmSaveState
 import ru.titeha.shiftalarm.ui.DiagnosticsScreen
 import ru.titeha.shiftalarm.ui.rememberCurrentMinute
 import ru.titeha.shiftalarm.ui.SettingsScreen
+import ru.titeha.shiftalarm.ui.nextPreviewText
+import ru.titeha.shiftalarm.ui.previewNextOccurrence
 import ru.titeha.shiftalarm.ui.theme.AppTheme
 import ru.titeha.shiftalarm.ui.theme.ThemeMode
 import java.time.DayOfWeek
@@ -149,6 +152,9 @@ class MainActivity : ComponentActivity() {
           val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
               missedAlarms = directBootStore.readMissed()
+              // A4: DE-маркеры могли измениться, пока экран был не виден (skip из плашки,
+              // уборка) — перечитываем снимок, чтобы «след:» не отстал на старом T.
+              vm.refreshSkippedMarkers()
             }
           }
           lifecycleOwner.lifecycle.addObserver(observer)
@@ -293,6 +299,8 @@ class MainActivity : ComponentActivity() {
               alarms = state.alarms,
               periodsByAlarm = state.periodsByAlarm,
               overridesByAlarm = state.overridesByAlarm,
+              skippedMillisByAlarm = state.skippedMillisByAlarm,
+              skippedMarkers = state.skippedMarkers,
               onAdd = {
                 vm.resetSaveState()
                 vm.openNewEditor(
@@ -438,6 +446,8 @@ private fun AlarmListScreen(
   periodsByAlarm: Map<Long, List<AlarmPeriod>>,
   overridesByAlarm: Map<Long, List<AlarmOverride>>,
   globalWeek: WorkWeek,
+  skippedMillisByAlarm: Map<Long, Set<Long>> = emptyMap(),
+  skippedMarkers: SkippedMarkersSnapshot = SkippedMarkersSnapshot.Loading,
   onAdd: () -> Unit,
   onEdit: (AlarmEntity) -> Unit,
   onToggle: (AlarmEntity, Boolean) -> Unit,
@@ -548,6 +558,8 @@ private fun AlarmListScreen(
               alarm = alarm,
               periods = periodsByAlarm[alarm.id].orEmpty(),
               overrides = overridesByAlarm[alarm.id].orEmpty(),
+              skippedMillis = skippedMillisByAlarm[alarm.id].orEmpty(),
+              skippedMarkers = skippedMarkers,
               now = currentMinute,
               globalWeek = globalWeek,
               onClick = { onEdit(alarm) },
@@ -567,6 +579,8 @@ private fun AlarmRow(
   alarm: AlarmEntity,
   periods: List<AlarmPeriod>,
   overrides: List<AlarmOverride>,
+  skippedMillis: Set<Long>,
+  skippedMarkers: SkippedMarkersSnapshot,
   now: LocalDateTime,
   globalWeek: WorkWeek,
   onClick: () -> Unit,
@@ -606,18 +620,30 @@ private fun AlarmRow(
             periods,
             dayOverrides,
             now,
-            globalWeek
+            globalWeek,
+            skippedMillis
           ) {
-            AlarmTimes.next(
-              alarm,
-              periods,
-              dayOverrides,
-              now,
-              globalWeek
+            previewNextOccurrence(
+              alarm = alarm,
+              periods = periods,
+              overrides = dayOverrides,
+              now = now,
+              globalWeek = globalWeek,
+              skippedMillis = skippedMillis
             )
           }
-          if (next != null) {
-            Text("след: ${formatNext(next, now.toLocalDate())}", style = MaterialTheme.typography.bodySmall)
+          // «След:» учитывает пропуски CE+DE; пока снимок маркеров не загружен/недоступен —
+          // ожидание/неизвестность, а не старое T как достоверный план.
+          val previewText = remember(next, skippedMarkers, now) {
+            nextPreviewText(
+              next = next,
+              markers = skippedMarkers,
+              today = now.toLocalDate(),
+              wallNowMillis = System.currentTimeMillis()
+            )
+          }
+          if (previewText != null) {
+            Text(previewText, style = MaterialTheme.typography.bodySmall)
           }
         }
       }
@@ -704,12 +730,6 @@ private fun describe(alarm: AlarmEntity): String {
       .filter { AlarmTimes.maskHas(mask, it) }
       .joinToString(", ") { DOW_SHORT[it.value - 1] }
   }
-}
-
-private fun formatNext(value: LocalDateTime, today: LocalDate): String {
-  val time = "%02d:%02d".format(value.hour, value.minute)
-  return if (value.toLocalDate() == today) "сегодня $time"
-  else "%02d.%02d %s".format(value.dayOfMonth, value.monthValue, time)
 }
 
 /**
