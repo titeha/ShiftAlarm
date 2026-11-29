@@ -574,11 +574,12 @@ class AlarmListViewModel(
     fun delete(alarm: AlarmEntity) = viewModelScope.launch {
         try {
             /*
-             * D5.3: сначала DE recovery-план, затем системные сигналы. Отказ DE-записи = отказ
-             * удаления: иначе после reboot до unlock locked-путь мог бы перевыставить звонок
-             * удалённого будильника. Ошибка не маскируется: журнал + сообщение пользователю.
+             * D5.3: удаление идёт под той же границей построения DE-плана, что и
+             * `refreshDirectBootCache`; отказ DE-записи = отказ удаления (иначе после reboot до
+             * unlock locked-путь мог бы перевыставить звонок удалённого будильника). Ошибка не
+             * маскируется: журнал + сообщение пользователю.
              */
-            if (!AlarmScheduler.deleteAlarm(context(), alarm.id)) {
+            if (!AlarmScheduler.deleteAlarm(context(), repo, alarm)) {
                 AlarmEventLog(context()).record(
                     AlarmEventType.ERROR,
                     "id=${alarm.id}: удаление не выполнено — DE-план не подтвердил снятие",
@@ -596,7 +597,6 @@ class AlarmListViewModel(
                 System.currentTimeMillis()
             )
 
-            repo.delete(alarm)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
