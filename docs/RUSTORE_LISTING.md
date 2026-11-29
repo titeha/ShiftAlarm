@@ -200,12 +200,31 @@ Android 8.0 (API 26) — подтягивается из манифеста ав
 - [ ] Теги: до 5 поисковых тегов (без keyword stuffing в описании)
 - [ ] APK не превышает 5 ГБ (фактически ~2.2 МБ)
 
-## 9. Статус сборки
+## 9. Статус сборки и проверок
 
-- [x] Unit tests: BUILD SUCCESSFUL
-- [x] Lint: BUILD SUCCESSFUL (без критичных предупреждений)
-- [x] Release build (R8/minify): BUILD SUCCESSFUL
-- [x] APK подписан release-ключом: apksigner verify OK
-- [ ] Instrumented migration test: не запускался в этой сессии (нет устройства)
-  (ранее пройдено: 7 тестов на устройстве M2101K6G)
-- [ ] Ручная проверка на реальном устройстве: рекомендуется перед публикацией
+Историческое evidence (ранее, на устройстве M2101K6G) и фактическое состояние для **1.1.2/4** —
+это разные вещи; ниже они разделены.
+
+Для текущего артефакта 1.1.2/4 (локальная сборка):
+
+- [x] Unit tests — `:app:testDebugUnitTest --rerun-tasks`: BUILD SUCCESSFUL, 93 класса / 738 тестов,
+      0 падений (число тестов — evidence прогона, не норматив).
+- [x] Lint — `:app:lintDebug --rerun-tasks`: BUILD SUCCESSFUL, 0 errors / 48 warnings / 5 hints.
+- [x] Release build (R8/minify) — `:app:assembleRelease --rerun-tasks`: BUILD SUCCESSFUL.
+- [x] APK подписан release-ключом: `apksigner verify` OK, сертификат `8fe90e70…6723202b`.
+- [ ] Instrumentation-тесты на **финальном 1.1.2 release APK** — **NOT RUN**. Ранее (другая сессия,
+      debug-сборка на M2101K6G) прошли 15 instrumentation-тестов миграции/DAO/связей — это
+      историческое evidence, а не проверка текущего release-артефакта.
+- [ ] Ручная матрица `docs/MANUAL_TEST_MATRIX.md` на minified-release — **NOT RUN** для 1.1.2.
+- [ ] Device-сценарии с реальным звонком на 1.1.2 — **NOT RUN** (A3 locked-boot подавление
+      пропущенного звонка, 1.1.1 → 1.1.2 миграция на устройстве).
+
+Статус выпуска: **1.1.2/4 отправлена владельцем на модерацию RuStore**; одобрение и публикация не
+подтверждены. 1.1.1 опубликована ранее.
+
+Историческое evidence (не относится к текущей проверке):
+
+- 15 instrumentation-тестов (миграция БД 7→8, DAO, relation-запросы) прошли на M2101K6G в
+  предыдущей сессии; прогон делался на debug-сборке, не на minified release 1.1.2.
+- На устройстве проходили ручные сценарии 1.1.0/1.1.1 (см. `docs/MANUAL_TEST_MATRIX.md`,
+  раздел «Фактический прогон»).
