@@ -362,6 +362,117 @@ object AlarmScheduler {
   }
 
   /**
+   * P2 (1.2.0): пропуск ровно одного срабатывания повторяющегося будильника из списка.
+   *
+   * Заменяет копию логики плашки: действие принимает точную пару `(alarmId, triggerAtMillis)` из
+   * подтверждения и идёт тем же DE-first путём, что и `PreRingReceiver.ACTION_DISABLE`:
+   * DE-маркер (recovery authority) → CE-зеркало → перепланирование по union CE+DE.
+   *
+   * Границы и порядок:
+   * - вся операция под [RESCHEDULE_MUTEX]: двойное нажатие и гонка с другим skip (плашка, повтор)
+   *   сериализуются, второе подтверждение видит уже записанный маркер и не пропускает следующий T;
+   * - вложенные замки идут в существующем порядке D5.3: [RESCHEDULE_MUTEX] → [PLAN_MUTEX]
+   *   (`refreshDirectBootCache`/`performMaintenance`) → store `LOCK`. Обратного порядка нет;
+   * - отказ DE-маркера не меняет `enabled`, не пишет CE-зеркало и не снимает звонок;
+   * - session звонка/снуз не трогаем: пропуск касается БУДУЩЕГО события, «Стоп» и уже принятый
+   *   снуз остаются как были.
+   */
+  suspend fun skipNextOccurrence(
+    context: Context,
+    repo: AlarmRepository,
+    request: SkipNextRequest,
+  ): SkipNextResult {
+    val store = DirectBootAlarmStore(context)
+
+    val result = RESCHEDULE_MUTEX.withLock {
+      runSkipNext(
+        request = request,
+        loadAlarm = { id -> repo.byId(id) },
+        loadNextMillis = { alarm -> nextTriggerAtMillis(context, repo, alarm) },
+        markerCommitted = { confirmed ->
+          store.readSkipped().any {
+            it.alarmId == confirmed.alarmId && it.triggerAtMillis == confirmed.triggerAtMillis
+          }
+        },
+        commitMarker = { confirmed ->
+          commitSkipMarker(
+            add = { store.addSkipped(confirmed.alarmId, confirmed.triggerAtMillis) },
+            maintenance = { performMaintenance(context, repo, force = true) },
+            onMaintenance = { outcome ->
+              Log.w(
+                TAG,
+                "Пропуск id=${confirmed.alarmId}: ёмкость маркеров заполнена — " +
+                  "внеплановая уборка: $outcome",
+              )
+            },
+          )
+        },
+        writeCeMirror = { confirmed ->
+          try {
+            repo.addSkipped(confirmed.alarmId, confirmed.triggerAtMillis)
+            true
+          } catch (error: CancellationException) {
+            throw error
+          } catch (error: Exception) {
+            Log.w(
+              TAG,
+              "Пропуск id=${confirmed.alarmId}: CE-зеркало не записано — reconcile добавит из DE",
+              error,
+            )
+            runCatching {
+              AlarmEventLog(context).record(
+                AlarmEventType.ERROR,
+                "id=${confirmed.alarmId}: CE skip не записан, reconcile добавит из DE",
+                System.currentTimeMillis(),
+              )
+            }
+            false
+          }
+        },
+        reschedule = { alarm ->
+          try {
+            reschedule(context, repo, alarm)
+            true
+          } catch (error: CancellationException) {
+            throw error
+          } catch (error: Exception) {
+            Log.w(
+              TAG,
+              "Пропуск id=${request.alarmId}: перепланирование не удалось (DE-маркер сохранён)",
+              error,
+            )
+            runCatching {
+              AlarmEventLog(context).record(
+                AlarmEventType.ERROR,
+                "id=${request.alarmId}: перепланирование после skip не удалось (DE-маркер сохранён)",
+                System.currentTimeMillis(),
+              )
+            }
+            false
+          }
+        },
+      )
+    }
+
+    // Отказ DE не маскируется: событие в журнале для диагностики, решение сообщает вызывающий слой.
+    if (result is SkipNextResult.DeRefused) {
+      Log.w(
+        TAG,
+        "Пропуск id=${request.alarmId}: DE-маркер не записан (${result.marker}) — пропуск не применён",
+      )
+      runCatching {
+        AlarmEventLog(context).record(
+          AlarmEventType.ERROR,
+          "id=${request.alarmId}: DE skip-маркер не записан (${result.marker}), пропуск из списка не применён",
+          System.currentTimeMillis(),
+        )
+      }
+    }
+
+    return result
+  }
+
+  /**
    * B-02: актуальное ближайшее срабатывание будильника (мс) тем же движком, что и планирование.
    * null — будильник выключен или срабатываний нет. Нужно приёмнику пред-сигнала, чтобы перед
    * показом плашки сверить сохранённое время с фактическим расписанием.
