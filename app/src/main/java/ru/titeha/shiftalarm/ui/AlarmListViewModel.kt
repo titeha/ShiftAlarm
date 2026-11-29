@@ -80,6 +80,34 @@ internal fun alarmListUiStates(
     }
 
 /**
+ * A5: текст результата настройки «Рабочая неделя». Успех сообщается только после
+ * подтверждённого перепланирования; [rescheduleFailures] == null — перепланирование не выполнено.
+ */
+internal fun workWeekMessage(title: String, rescheduleFailures: Int?): String = when {
+    rescheduleFailures == null -> WORK_WEEK_RESCHEDULE_INCOMPLETE
+    rescheduleFailures > 0 ->
+        "Рабочая неделя сохранена, но не перепланировано будильников: $rescheduleFailures"
+
+    else -> "Рабочая неделя: $title"
+}
+
+/** A5: ошибка массового перепланирования видна вызывающему слою (null — операция не выполнена). */
+internal fun rescheduleFailureMessage(failedCount: Int?): String =
+    if (failedCount == null) {
+        RESCHEDULE_INCOMPLETE
+    } else {
+        "Не удалось перепланировать будильники: $failedCount"
+    }
+
+internal const val WORK_WEEK_NOT_SAVED = "Рабочая неделя: не удалось сохранить настройку"
+
+internal const val WORK_WEEK_RESCHEDULE_INCOMPLETE =
+    "Рабочая неделя сохранена, но сигналы не перепланированы — проверьте будильники"
+
+internal const val RESCHEDULE_INCOMPLETE =
+    "Не удалось перепланировать будильники — проверьте их в списке"
+
+/**
  * ViewModel экрана списка: держит потоки Room и операции над будильниками.
  *
  * Сохранение имеет отдельное состояние, чтобы редактор не закрывался раньше
@@ -462,16 +490,50 @@ class AlarmListViewModel(
      * настройка влияет на следующий звонок, поэтому записи мало — нужно обновить AlarmManager.
      * Путь массовый (как [AlarmScheduler.rescheduleAll] при старте), периоды и правки
      * перечитываются из БД.
+     *
+     * A5: сообщение об успехе — только после подтверждённого перепланирования; ошибка сохранения
+     * или перепланирования видна пользователю и не превращается в «сохранено/успешно».
      */
     fun applyWorkWeek(preset: WorkWeekPreset, customMask: Int) = viewModelScope.launch {
-        SettingsStore(context()).setWorkWeek(preset, customMask)
-        AlarmScheduler.rescheduleAll(context(), repo)
-        _userMessages.send("Рабочая неделя: ${preset.title}")
+        try {
+            SettingsStore(context()).setWorkWeek(preset, customMask)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Не удалось сохранить рабочую неделю ${preset.name}", error)
+            _userMessages.send(WORK_WEEK_NOT_SAVED)
+            return@launch
+        }
+
+        val failedCount = try {
+            AlarmScheduler.rescheduleAll(context(), repo).failedCount
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Рабочая неделя: перепланирование не выполнено", error)
+            null
+        }
+
+        _userMessages.send(workWeekMessage(preset.title, failedCount))
     }
 
-    /** Перепланировать все включённые будильники (NF1: тумблер плашки за час до звонка). */
+    /**
+     * Перепланировать все включённые будильники (NF1: тумблер плашки за час до звонка).
+     * A5: отказ не глотается — пользователю сообщается, какие будильники не перепланированы.
+     */
     fun rescheduleAll() = viewModelScope.launch {
-        AlarmScheduler.rescheduleAll(context(), repo)
+        val failedCount = try {
+            AlarmScheduler.rescheduleAll(context(), repo).failedCount
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Не удалось перепланировать будильники", error)
+            null
+        }
+
+        if (failedCount != 0) {
+            _userMessages.send(rescheduleFailureMessage(failedCount))
+        }
     }
 
     /**
