@@ -116,6 +116,23 @@ enum class MarkerAddResult {
  * записи новый маркер не становится «видимым», и действие, объявленное неуспешным, не продолжает
  * фильтровать срабатывания. Чтение всегда возвращает последнее подтверждённое состояние.
  */
+/**
+ * Снимок подтверждённых DE skip-маркеров для UI.
+ *
+ * Публикуется единственным владельцем чтения — [DirectBootSkipStore] — и только по подтверждённым
+ * данным (initial с диска/legacy либо успешный `commit`). Неуспешная запись снимок не меняет.
+ */
+sealed interface SkippedMarkersSnapshot {
+    /** Файл ещё не прочитан: опираться на «пропусков нет» нельзя, превью ждёт снимок. */
+    data object Loading : SkippedMarkersSnapshot
+
+    /** Подтверждённые маркеры — ровно то, по чему принимают решения планировщик и locked-путь. */
+    data class Loaded(val markers: List<SkippedMarker>) : SkippedMarkersSnapshot
+
+    /** Файл повреждён/не декодируется: маркеры недоступны, превью не должно выдавать догадку за факт. */
+    data object Unavailable : SkippedMarkersSnapshot
+}
+
 class SkipMarkerState(
     private val maxMarkers: Int,
     initial: List<SkippedMarker> = emptyList(),
@@ -182,12 +199,17 @@ class SkipMarkerState(
  * Чистый (без `android.*`) seam: чтение/запись идёт в файл, идемпотентность, точечное удаление и
  * лимит — в [SkipMarkerState]. Используется android-обёрткой [DirectBootAlarmStore], а в тестах —
  * напрямую на временной директории.
+ *
+ * [onSnapshot] — единственная точка публикации подтверждённого снимка для UI: вызывается при
+ * первичной загрузке (включая повреждённый файл) и после каждой успешной записи; отказ записи
+ * снимок не меняет.
  */
 class DirectBootSkipStore(
     directory: java.io.File,
     private val maxMarkers: Int,
     fileName: String = "skipped_v1",
     private val legacy: List<SkippedMarker> = emptyList(),
+    private val onSnapshot: ((SkippedMarkersSnapshot) -> Unit)? = null,
 ) {
     private val file = DirectBootSkipFile.inDirectory(directory, fileName)
     private var state: SkipMarkerState? = null
@@ -202,29 +224,59 @@ class DirectBootSkipStore(
     fun corrupted(): Boolean = file.read().corrupted
 
     /** Идемпотентно добавить маркер; результат отличает занятый лимит от ошибки записи. */
-    fun add(marker: SkippedMarker): MarkerAddResult = state().add(marker) { file.write(it) }
+    fun add(marker: SkippedMarker): MarkerAddResult = state().add(marker) { persist(it) }
 
     /** Удалить ровно одну пару; `false` — запись не подтверждена. */
     fun remove(alarmId: Long, triggerAtMillis: Long): Boolean =
-        state().remove(alarmId, triggerAtMillis) { file.write(it) }
+        state().remove(alarmId, triggerAtMillis) { persist(it) }
 
     /** Удалить прошедшие маркеры; `false` — запись не подтверждена. */
     fun removeOlderThan(cutoffMillis: Long): Boolean =
-        state().removeOlderThan(cutoffMillis) { file.write(it) }
+        state().removeOlderThan(cutoffMillis) { persist(it) }
 
     /** Перезаписать маркеры целиком; `false` — запись не подтверждена. */
     fun write(markers: List<SkippedMarker>): Boolean =
-        state().write(markers) { file.write(it) }
+        state().write(markers) { persist(it) }
+
+    /**
+     * Перечитать файл с диска: снимок снова равен подтверждённому на диске состоянию
+     * (старт процесса, возврат на экран). Нужно после неудачных записей и для reconciliation.
+     */
+    fun reload(): List<SkippedMarker> {
+        state = null
+        return state().read()
+    }
+
+    /**
+     * Запись подтверждена — только тогда публикуем новый снимок. Отказ записи не должен
+     * превращаться в «пропуск принят» (и в скрытое старое T как достоверный план).
+     */
+    private fun persist(next: List<SkippedMarker>): Boolean {
+        val ok = file.write(next)
+        if (ok) onSnapshot?.invoke(SkippedMarkersSnapshot.Loaded(next))
+        return ok
+    }
 
     /**
      * Инициализация состояния: файл (если есть) — авторитетен; иначе — [legacy] (in-memory защита
      * legacy-маркеров, пока первая запись не перенесёт их в файл). Так неудачный перенос legacy не
      * теряет защиту и не запрещает последующий перенос при первой успешной мутации.
+     * Снимок публикуется сразу: [SkippedMarkersSnapshot.Unavailable] для повреждённого файла
+     * (читать его как «пропусков нет» нельзя).
      */
     private fun state(): SkipMarkerState {
         state?.let { return it }
         val read = file.read()
         val initial = if (file.exists()) read.markers else legacy
-        return SkipMarkerState(maxMarkers, initial).also { state = it }
+        return SkipMarkerState(maxMarkers, initial).also {
+            state = it
+            onSnapshot?.invoke(
+                if (read.corrupted) {
+                    SkippedMarkersSnapshot.Unavailable
+                } else {
+                    SkippedMarkersSnapshot.Loaded(initial)
+                }
+            )
+        }
     }
 }

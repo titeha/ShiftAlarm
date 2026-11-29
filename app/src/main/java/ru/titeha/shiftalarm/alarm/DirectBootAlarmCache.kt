@@ -3,6 +3,9 @@ package ru.titeha.shiftalarm.alarm
 import android.content.Context
 import android.util.Log
 import androidx.core.content.edit
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
@@ -353,6 +356,15 @@ class DirectBootAlarmStore(context: Context) {
     fun readSkipped(): List<SkippedMarker> = synchronized(LOCK) { skipStore().read() }
 
     /**
+     * Перечитать DE skip-маркеры с диска и опубликовать подтверждённый снимок в
+     * [skippedMarkers] — для старта процесса и возврата на экран (resume reconciliation).
+     * Вызывать вне main thread: читает файл/legacy prefs под общим [LOCK].
+     */
+    fun refreshSkippedSnapshot() {
+        synchronized(LOCK) { skipStore().reload() }
+    }
+
+    /**
      * Идемпотентно добавить skip-маркер. A3.2a: атомарная запись в файл с явным результатом.
      * A3.4 (C4): результат отличает занятый лимит ([MarkerAddResult.LimitReached]) от
      * неподтверждённой записи ([MarkerAddResult.WriteFailed]) — только первое лечится уборкой.
@@ -503,6 +515,8 @@ class DirectBootAlarmStore(context: Context) {
             directory = deDir,
             maxMarkers = MAX_SKIPPED_MARKERS,
             legacy = readSkippedLocked(),
+            // Единственная точка публикации снимка для UI: initial с диска и каждая успешная запись.
+            onSnapshot = { snapshot -> skippedSnapshot.value = snapshot },
         )
         if (store.corrupted()) {
             Log.w(TAG, "DirectBootAlarmStore: skip-файл повреждён — прочитан из backup/пусто")
@@ -511,7 +525,7 @@ class DirectBootAlarmStore(context: Context) {
         return store
     }
 
-    private companion object {
+    internal companion object {
         /**
          * AUD-3: общий замок на ВСЕ экземпляры [DirectBootAlarmStore] (receiver/service/scheduler/
          * UI создают много объектов). [DirectBootEventBuffer] держит отдельный замок, хотя prefs-файл
@@ -543,5 +557,16 @@ class DirectBootAlarmStore(context: Context) {
 
         /** A3.4 (R-C4-2): подтверждённая отметка успешной уборки (общая для всех экземпляров). */
         private val stampState = ConfirmedStamp()
+
+        /**
+         * A4: подтверждённый снимок DE skip-маркеров для UI — один владелец на процесс.
+         * Начинается с [SkippedMarkersSnapshot.Loading]: до чтения файла пустой набор не выдаётся
+         * за «пропусков нет».
+         */
+        private val skippedSnapshot =
+            MutableStateFlow<SkippedMarkersSnapshot>(SkippedMarkersSnapshot.Loading)
+
+        /** Реактивный снимок DE-маркеров: обновляется только подтверждёнными мутациями store. */
+        val skippedMarkers: StateFlow<SkippedMarkersSnapshot> = skippedSnapshot.asStateFlow()
     }
 }

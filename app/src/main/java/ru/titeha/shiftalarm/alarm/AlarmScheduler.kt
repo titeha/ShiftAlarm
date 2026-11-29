@@ -405,22 +405,20 @@ object AlarmScheduler {
   }
 
   /**
-   * A3: union CE+DE пропущенных срабатываний будильника (epoch millis). CE Room — зеркало,
-   * DE-маркер — recovery authority; ни один путь не должен разрешить trigger, помеченный в любом
-   * из хранилищ. DE читается напрямую (SharedPreferences, синхронно) — доступно и до разблокировки.
+   * A3: union CE+DE пропущенных срабатываний будильника (epoch millis). Логика объединения —
+   * [SkippedUnion] (общий владелец с UI). CE Room — зеркало, DE-маркер — recovery authority;
+   * ни один путь не должен разрешить trigger, помеченный в любом из хранилищ. DE читается напрямую
+   * (SharedPreferences/файл, синхронно) — доступно и до разблокировки.
    */
   private suspend fun skippedUnion(
     context: Context,
     repo: AlarmRepository,
     alarmId: Long,
-  ): Set<Long> {
-    val ce = repo.skippedFor(alarmId).toSet()
-    val de = DirectBootAlarmStore(context).readSkipped()
-      .filter { it.alarmId == alarmId }
-      .map { it.triggerAtMillis }
-      .toSet()
-    return ce + de
-  }
+  ): Set<Long> = SkippedUnion.millis(
+    ceMillis = repo.skippedFor(alarmId),
+    deMarkers = DirectBootAlarmStore(context).readSkipped(),
+    alarmId = alarmId,
+  )
 
   /**
    * Поставить системный сигнal на [triggerAtMillis]. Возвращает false, если ОС отказала из-за

@@ -101,6 +101,12 @@ class AlarmRepository(context: Context) {
 
   // --- Пропущенные срабатывания (кнопка «Выключить будильник» в плашке PreRing) ---
 
+  /**
+   * Все CE-пропуски живым потоком (пакетно, без запроса на карточку) — вход превью «след:».
+   * Это только зеркало: DE-маркеры добавляет [ru.titeha.shiftalarm.alarm.SkippedUnion].
+   */
+  val allSkipped: Flow<List<SkippedAlarmOccurrence>> = skippedDao.observeAll()
+
   /** Пометить конкретное срабатывание [triggerAtMillis] (epoch millis) пропущенным. Идемпотентно. */
   suspend fun addSkipped(alarmId: Long, triggerAtMillis: Long) =
     skippedDao.insert(SkippedAlarmOccurrence(alarmId = alarmId, triggerAtMillis = triggerAtMillis))
