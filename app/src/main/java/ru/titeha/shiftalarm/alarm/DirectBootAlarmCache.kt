@@ -239,6 +239,29 @@ internal fun removeFired(
 internal fun withoutBase(cache: List<CachedAlarm>, alarmId: Long): List<CachedAlarm> =
   cache.filterNot { it.alarmId == alarmId }
 
+/**
+ * D5.3/F1: снятие id из DE-плана с учётом подтверждённости записи.
+ *
+ * `SharedPreferences.commit() == false` уже меняет память: чтение возвращает план **без** записи,
+ * хотя на диске она осталась. Поэтому «в памяти ничего не изменилось» само по себе не доказывает,
+ * что на диске записи нет: при неподтверждённом плане такой вызов обязан вернуть `false`
+ * (отказ), а не разрешить удаление CE-записи — иначе после ребута старый план вернёт удалённый
+ * будильник в locked-путь (дефект D5.3).
+ *
+ * `before` — план в памяти (может быть «грязным» после неуспешной записи); `planConfirmed` —
+ * доверяем ли памяти как подтверждённому состоянию диска (см. [PlanWriteState]).
+ */
+internal fun removeAllOutcome(
+  before: List<CachedAlarm>,
+  planConfirmed: Boolean,
+  persist: (List<CachedAlarm>) -> Boolean,
+  alarmId: Long,
+): Boolean {
+  val after = withoutBase(before, alarmId)
+  if (after == before) return planConfirmed
+  return persist(after)
+}
+
 /** AUD-3: вставить/обновить снуз-запись будильника (один активный снуз на будильник). */
 internal fun withSnooze(snoozes: List<CachedAlarm>, snooze: CachedAlarm): List<CachedAlarm> =
   snoozes.filterNot { it.alarmId == snooze.alarmId } + snooze
@@ -287,11 +310,17 @@ class DirectBootAlarmStore(context: Context) {
      * Пишем только при реальном изменении и только по известному плану: повреждённое значение
      * декодируется в пустой список, поэтому отсутствие записей трактуется как «уже снято» и не
      * стирает чужой план перезаписью.
+     * D5.3/F1: «изменений нет» засчитывается только для подтверждённого плана — после
+     * `commit=false` память уже без записи, а на диске она осталась, и повтор не должен выдавать
+     * успех без подтверждённой записи (см. [removeAllOutcome]).
      */
     fun removeAll(alarmId: Long): Boolean = synchronized(LOCK) {
-        val before = readBaseLocked()
-        val after = withoutBase(before, alarmId)
-        if (after == before) true else writeBaseLocked(after)
+        removeAllOutcome(
+            before = readBaseLocked(),
+            planConfirmed = planState.isConfirmed,
+            persist = { next -> writeBaseLocked(next) },
+            alarmId = alarmId,
+        )
     }
 
     /**

@@ -503,29 +503,39 @@ object AlarmScheduler {
   }
 
   /**
-   * D5.3: удаление будильника пользователем — сначала id из DE recovery-плана (`cache_v1`),
-   * затем оба системных сигнала (base + pre-ring).
+   * D5.3: удаление будильника пользователем — снять id из DE recovery-плана (`cache_v1`),
+   * оба системных сигнала (base + pre-ring) и удалить CE-запись **в одной границе построения
+   * плана**.
    *
-   * Порядок важен: если сначала снять сигналы, при отказе DE-записи в `cache_v1` остаётся запись
-   * удаляемого будильника — после reboot до unlock `reArmFromCache` перевыставит её, а
-   * `handleAlarmLocked` пропустит через `FiringPolicy.planAdmits` (звонок удалённого будильника).
-   * Отказ DE-записи — отказ удаления: сигналы не трогаются, будильник остаётся рабочим, ошибка
-   * видна вызывающему слою. Широкий `rescheduleAll` не вызывается: он не должен трогать общие
-   * pre-ring плашки.
+   * F1: отказ DE-записи = отказ удаления: сигналы и CE-запись не трогаются, будильник остаётся
+   * рабочим, ошибка видна вызывающему слою. Широкий `rescheduleAll` не вызывается.
+   *
+   * F2: `refreshDirectBootCache` держит [PLAN_MUTEX] от чтения CE до записи плана. Если удалять
+   * CE вне этого замка, конкурентная пересборка с уже снятым снимком успела бы записать
+   * устаревший план с удалённым id — после reboot до unlock locked-путь мог бы прозвонить его.
+   * Порядок замков тот же, что у `rescheduleAll`: [RESCHEDULE_MUTEX] → [PLAN_MUTEX] → store `LOCK`
+   * (внутри `removeAll`), обратного порядка в коде нет.
    */
-  fun deleteAlarm(context: Context, alarmId: Long): Boolean {
-    val outcome = deleteAlarmOutcome(
-      removeFromDePlan = { DirectBootAlarmStore(context).removeAll(alarmId) },
-      cancelSignals = { cancel(context, alarmId) },
-    )
-    if (outcome == DeleteAlarmOutcome.DePlanRejected) {
+  suspend fun deleteAlarm(
+    context: Context,
+    repo: AlarmRepository,
+    alarm: AlarmEntity,
+  ): Boolean {
+    val released = RESCHEDULE_MUTEX.withLock {
+      deleteAlarmCoordinated(
+        planMutex = PLAN_MUTEX,
+        removeFromDePlan = { DirectBootAlarmStore(context).removeAll(alarm.id) },
+        cancelSignals = { cancel(context, alarm.id) },
+        deleteRecord = { repo.delete(alarm) },
+      )
+    }
+    if (!released) {
       Log.w(
         TAG,
-        "Удаление id=$alarmId: DE-план не подтвердил снятие — сигналы и запись не тронуты",
+        "Удаление id=${alarm.id}: DE-план не подтвердил снятие — сигналы и запись не тронуты",
       )
-      return false
     }
-    return true
+    return released
   }
 
   /**

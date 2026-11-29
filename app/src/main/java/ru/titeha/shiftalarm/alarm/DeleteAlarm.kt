@@ -1,5 +1,8 @@
 package ru.titeha.shiftalarm.alarm
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
 /**
  * D5.3: результат удаления будильника на уровне «DE recovery-план + системные сигналы».
  */
@@ -34,4 +37,30 @@ internal fun deleteAlarmOutcome(
     if (!removeFromDePlan()) return DeleteAlarmOutcome.DePlanRejected
     cancelSignals()
     return DeleteAlarmOutcome.Released
+}
+
+/**
+ * D5.3/F2: удаление под границей построения DE-плана.
+ *
+ * `refreshDirectBootCache` держит [planMutex] от чтения CE до записи `cache_v1`. Удаление
+ * (снятие DE-записи + системные сигналы + удаление CE) обязано войти в тот же замок: иначе
+ * конкурентная пересборка, уже снявшая снимок с удаляемым id, запишет устаревший план после
+ * удаления — и locked-путь после reboot может прозвонить удалённый будильник.
+ *
+ * Замок берётся до чтения плана и держится до удаления CE-записи: удалить CE вне замка
+ * недостаточно (refresh может прочитать его между unlock и удалением).
+ *
+ * `false` — DE-план не подтвердил снятие: сигналы и CE-запись не тронуты (см. [deleteAlarmOutcome]).
+ */
+internal suspend fun deleteAlarmCoordinated(
+    planMutex: Mutex,
+    removeFromDePlan: () -> Boolean,
+    cancelSignals: () -> Unit,
+    deleteRecord: suspend () -> Unit,
+): Boolean = planMutex.withLock {
+    if (deleteAlarmOutcome(removeFromDePlan, cancelSignals) == DeleteAlarmOutcome.DePlanRejected) {
+        return@withLock false
+    }
+    deleteRecord()
+    true
 }
