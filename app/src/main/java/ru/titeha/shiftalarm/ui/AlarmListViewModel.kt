@@ -597,7 +597,6 @@ class AlarmListViewModel(
                 System.currentTimeMillis()
             )
 
-            repo.delete(alarm)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
