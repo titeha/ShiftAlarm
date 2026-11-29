@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import ru.titeha.shiftalarm.MainActivity
 import ru.titeha.shiftalarm.data.AlarmEventLog
@@ -48,6 +49,23 @@ object RingSessionController {
      */
     fun onRingTimeout(context: Context, alarmId: Long, label: String): Boolean =
         applyEvent(context, alarmId, label, RingEvent.RingTimeout)
+
+    /**
+     * A5: «Отложить» по всей группе. Снуз ставится КАЖДОМУ участнику (без короткого замыкания),
+     * сигнал глушится только если снуз поставлен/не нужен всем. При частичном отказе уже
+     * поставленные снузы откатываются, сессии восстанавливаются — группа продолжает звонить целиком
+     * и плашка остаётся путём повтора (вместо «половина отложена, половина звонит»).
+     */
+    fun onSnoozePressedGroup(context: Context, members: List<RingGroupMember>): Boolean =
+        applyGroupEvent(context, members) { member ->
+            onSnoozePressed(context, member.alarmId, member.label)
+        }
+
+    /** A5: авто-перезвон по всей группе — та же согласованность, что и у ручного снуза. */
+    fun onRingTimeoutGroup(context: Context, members: List<RingGroupMember>): Boolean =
+        applyGroupEvent(context, members) { member ->
+            onRingTimeout(context, member.alarmId, member.label)
+        }
 
     /** Сколько снузов ещё доступно для будильника (для подписи «осталось N» и показа кнопки). */
     fun remainingSnoozes(context: Context, alarmId: Long): Int {
@@ -129,6 +147,72 @@ object RingSessionController {
             store.put(result.state)
         }
         return true
+    }
+
+    /**
+     * A5: попытка события для всех участников группы с откатом при частичном отказе.
+     *
+     * Возвращает true, только если действие принято каждым участником; в этом случае (и только
+     * в нём) вызывающий глушит сигнал. Иначе успешные снузы откатываются: отменяется системный
+     * снуз и восстанавливается сессия, которая была до попытки. Откат идемпотентен, поэтому
+     * выполняется для всех участников: у отказавшего сессия уже не менялась.
+     */
+    private fun applyGroupEvent(
+        context: Context,
+        members: List<RingGroupMember>,
+        attempt: (RingGroupMember) -> Boolean,
+    ): Boolean {
+        if (members.isEmpty()) return false
+
+        val store = RingSessionStore(context)
+        val previous = members.associate { it.alarmId to store.find(it.alarmId) }
+
+        val decision = attemptGroupSnooze(
+            members = members,
+            alarmIdOf = { it.alarmId },
+            attempt = attempt,
+        )
+        if (decision is GroupSnoozeDecision.StopRinging) return true
+
+        rollbackGroupSnooze(
+            context = context,
+            members = members,
+            previous = previous,
+            failedIds = (decision as GroupSnoozeDecision.RollBack).failedIds,
+        )
+        return false
+    }
+
+    /** A5: откат снузов группы и восстановление сессий — группа остаётся звонить целиком. */
+    private fun rollbackGroupSnooze(
+        context: Context,
+        members: List<RingGroupMember>,
+        previous: Map<Long, RingSessionState?>,
+        failedIds: List<Long>,
+    ) {
+        val store = RingSessionStore(context)
+        members.forEach { member ->
+            runCatching { AlarmScheduler.cancelSnooze(context, member.alarmId) }
+                .onFailure { error ->
+                    Log.w(TAG, "Групповой снуз: не удалось снять снуз id=${member.alarmId}", error)
+                }
+            val before = previous[member.alarmId]
+            if (before != null) {
+                store.put(before)
+            } else {
+                store.remove(member.alarmId)
+            }
+        }
+
+        // Записи SNOOZED попыток остаются в журнале как след события; явная строка фиксирует откат.
+        val rolledBackIds = members.map { it.alarmId }.filterNot { it in failedIds }
+        writeJournal(
+            context,
+            AlarmEventType.ERROR,
+            "групповой снуз: отказ у id=${failedIds.joinToString(",")}; " +
+                "откатаны снузы id=${rolledBackIds.joinToString(",")} — звонок продолжается",
+            System.currentTimeMillis(),
+        )
     }
 
     private fun journal(context: Context, entry: RingJournalEntry, alarmId: Long, nowMillis: Long) {
@@ -222,4 +306,5 @@ object RingSessionController {
 
     private const val MISSED_CHANNEL_ID = "missed_channel"
     private const val MISSED_NOTIFICATION_BASE = 2000
+    private const val TAG = "RingSessionController"
 }

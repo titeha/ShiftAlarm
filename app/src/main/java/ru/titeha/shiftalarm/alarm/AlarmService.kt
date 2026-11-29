@@ -72,11 +72,11 @@ class AlarmService : Service() {
      * «Отложить» — по всей группе. Снуз ставится КАЖДОМУ участнику отдельно (своя сессия) и только
      * если он реально поставлен. AUD-12 (S-01): сигнал глушим, только если снуз удалось поставить
      * (или глушить нечего) КАЖДОМУ участнику; иначе звонок продолжается.
+     * A5: при частичном отказе уже поставленные снузы откатываются (группа не остаётся «наполовину
+     * отложенной»), а плашка остаётся путём повтора.
      */
     if (action == ACTION_SNOOZE) {
-      val mayStop = group.isNotEmpty() && group.all { member ->
-        RingSessionController.onSnoozePressed(this, member.alarmId, member.label)
-      }
+      val mayStop = RingSessionController.onSnoozePressedGroup(this, group)
       if (mayStop) {
         stopRingingAndSelf()
       }
@@ -141,9 +141,9 @@ class AlarmService : Service() {
   private fun onRingTimeout() {
     // AUD-17: таймаут — один раз на группу, но авто-снуз ставится КАЖДОМУ участнику (своя сессия).
     // AUD-12 (S-01): глушим сигнал, только если снуз удалось поставить (или глушить нечего) всем.
-    val mayStop = group.isNotEmpty() && group.all { member ->
-      RingSessionController.onRingTimeout(this, member.alarmId, member.label)
-    }
+    // A5: попытка идёт всем участникам, а при частичном отказе снузы откатываются — группа
+    // продолжает звонить согласованно.
+    val mayStop = RingSessionController.onRingTimeoutGroup(this, group)
     if (mayStop) {
       stopRingingAndSelf()
     }
