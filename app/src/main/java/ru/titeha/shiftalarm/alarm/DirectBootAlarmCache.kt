@@ -3,6 +3,9 @@ package ru.titeha.shiftalarm.alarm
 import android.content.Context
 import android.util.Log
 import androidx.core.content.edit
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
@@ -112,6 +115,25 @@ internal fun staleMissed(
 ): List<CachedAlarm> = cache.filter { it.triggerAtMillis < nowMillis - graceMs }
 
 /**
+ * A3: просроченные записи кэша, НЕ покрытые skip-маркером. Пользовательский skip не должен
+ * превращаться в ложную missed-карточку (D2). Сверка — по точной паре `(alarmId, triggerAtMillis)`.
+ */
+internal fun missedExcludingSkipped(
+  cache: List<CachedAlarm>,
+  skipped: Set<Pair<Long, Long>>,
+  nowMillis: Long,
+  graceMs: Long
+): List<CachedAlarm> = cache.filter {
+  it.triggerAtMillis < nowMillis - graceMs && (it.alarmId to it.triggerAtMillis) !in skipped
+}
+
+/** A3: DE-план без skip-маркеров (по точной паре `(alarmId, triggerAtMillis)`). */
+internal fun excludingSkipped(
+  cache: List<CachedAlarm>,
+  skipped: Set<Pair<Long, Long>>
+): List<CachedAlarm> = cache.filterNot { (it.alarmId to it.triggerAtMillis) in skipped }
+
+/**
  * AUD-2: собрать записи плана одного будильника из списка будущих моментов срабатывания.
  * Чистая функция — покрыта unit-тестами; разовый будильник несёт флаг [CachedAlarm.oneShot].
  */
@@ -162,6 +184,32 @@ internal fun nextCached(
   .minByOrNull { it.triggerAtMillis }
 
 /**
+ * A3: ближайшая будущая НЕпропущенная запись этого будильника. [skippedMillis] — trigger-времена
+ * этого же будильника, помеченные skip-маркером (DE или union CE+DE).
+ */
+internal fun nextCachedUnskipped(
+  cache: List<CachedAlarm>,
+  alarmId: Long,
+  nowMillis: Long,
+  skippedMillis: Set<Long>,
+): CachedAlarm? = cache
+  .filter { it.alarmId == alarmId && it.triggerAtMillis > nowMillis && it.triggerAtMillis !in skippedMillis }
+  .minByOrNull { it.triggerAtMillis }
+
+/**
+ * A3: выбор ближайшей допустимой записи будильника для re-arm из кэша (locked boot): не просрочена
+ * сверх [graceMs] и не помечена skip-маркером.
+ */
+internal fun rearmCandidate(
+  entries: List<CachedAlarm>,
+  skippedMillis: Set<Long>,
+  nowMillis: Long,
+  graceMs: Long,
+): CachedAlarm? = entries
+  .filter { it.triggerAtMillis >= nowMillis - graceMs && it.triggerAtMillis !in skippedMillis }
+  .minByOrNull { it.triggerAtMillis }
+
+/**
  * AUD-2: убрать ровно сработавшую запись и сохранить остальные записи того же будильника.
  *
  * Сначала ищем запись с точным временем срабатывания; если exact нет (locked re-arm мог сдвинуть
@@ -207,9 +255,10 @@ internal fun withMissed(
 ): List<CachedAlarm> = (existing + missed).takeLast(max)
 
 class DirectBootAlarmStore(context: Context) {
-    private val prefs = context.applicationContext
+    private val deContext = context.applicationContext
         .createDeviceProtectedStorageContext()
-        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val prefs = deContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val deDir = deContext.filesDir
 
     /**
      * AUD-3: запись плана целиком. Критичная — `commit()` (последующий [read] должен видеть
@@ -228,6 +277,21 @@ class DirectBootAlarmStore(context: Context) {
      */
     fun removeFired(alarmId: Long, firedAtMillis: Long) = synchronized(LOCK) {
         writeBaseLocked(removeFired(readBaseLocked(), alarmId, firedAtMillis))
+    }
+
+    /**
+     * A3.3: убрать из DE-плана ВСЕ записи будильника, который больше не должен звонить
+     * (завершённый разовый, удалённый участник группы). `false` — запись не подтверждена, старый
+     * план остаётся авторитетным для locked boot.
+     *
+     * Пишем только при реальном изменении и только по известному плану: повреждённое значение
+     * декодируется в пустой список, поэтому отсутствие записей трактуется как «уже снято» и не
+     * стирает чужой план перезаписью.
+     */
+    fun removeAll(alarmId: Long): Boolean = synchronized(LOCK) {
+        val before = readBaseLocked()
+        val after = withoutBase(before, alarmId)
+        if (after == before) true else writeBaseLocked(after)
     }
 
     /**
@@ -259,12 +323,12 @@ class DirectBootAlarmStore(context: Context) {
     fun readSnoozes(): List<CachedAlarm> = synchronized(LOCK) { readSnoozesLocked() }
 
     /** Вставить/обновить снуз-звонок. AUD-3: RMW под общим замком, `commit()`. */
-    fun putSnooze(snooze: CachedAlarm) = synchronized(LOCK) {
+    fun putSnooze(snooze: CachedAlarm): Boolean = synchronized(LOCK) {
         writeSnoozesLocked(withSnooze(readSnoozesLocked(), snooze))
     }
 
     /** Убрать снуз-звонок. AUD-3: RMW под общим замком, `commit()`. */
-    fun removeSnooze(alarmId: Long) = synchronized(LOCK) {
+    fun removeSnooze(alarmId: Long): Boolean = synchronized(LOCK) {
         writeSnoozesLocked(withoutSnooze(readSnoozesLocked(), alarmId))
     }
 
@@ -286,6 +350,109 @@ class DirectBootAlarmStore(context: Context) {
         prefs.edit(commit = true) { remove(KEY_MISSED) }
     }
 
+    // --- A3: skip-маркеры (DE recovery authority) ---
+
+    /** Skip-маркеры: точные пары `(alarmId, triggerAtMillis)`. Только подтверждённое состояние. */
+    fun readSkipped(): List<SkippedMarker> = synchronized(LOCK) { skipStore().read() }
+
+    /**
+     * Перечитать DE skip-маркеры с диска и опубликовать подтверждённый снимок в
+     * [skippedMarkers] — для старта процесса и возврата на экран (resume reconciliation).
+     * Вызывать вне main thread: читает файл/legacy prefs под общим [LOCK].
+     */
+    fun refreshSkippedSnapshot() {
+        synchronized(LOCK) { skipStore().reload() }
+    }
+
+    /**
+     * Идемпотентно добавить skip-маркер. A3.2a: атомарная запись в файл с явным результатом.
+     * A3.4 (C4): результат отличает занятый лимит ([MarkerAddResult.LimitReached]) от
+     * неподтверждённой записи ([MarkerAddResult.WriteFailed]) — только первое лечится уборкой.
+     */
+    fun addSkipped(alarmId: Long, triggerAtMillis: Long): MarkerAddResult = synchronized(LOCK) {
+        skipStore().add(SkippedMarker(alarmId, triggerAtMillis))
+    }
+
+    /**
+     * A3.4 (C3): убрать маркеры, которые больше никого не защищают ([markersToRemove]).
+     *
+     * Читает **тот же** DE-план, которым пользуются детектор пропусков и locked-путь, и
+     * подтверждённое состояние маркеров — всё под общим [LOCK], поэтому план и маркеры не могут
+     * измениться между вычислением и записью (нет lost update и нет «удалили по устаревшему плану»).
+     *
+     * A3.4 (F-C5-1): подтверждённость плана перепроверяется здесь, под тем же [LOCK], до чтения
+     * плана и маркеров ([pruneSkipMarkers]). Значение, которое передаётся в `runMaintenance`, было
+     * прочитано до suspend-чтения списка будильников; за это время конкурентный receiver мог
+     * записать план с `commit=false` (в памяти пары нет, на диске есть). По такому плану уборка
+     * запрещена: маркеры остались бы D2-guard, а не были бы удалены.
+     *
+     * `true` — удалять было нечего ИЛИ новая версия подтверждена. `false` — запись не подтверждена
+     * ИЛИ план не подтверждён к моменту уборки: маркеры остались прежними (подтверждённый снимок
+     * [SkipMarkerState] меняется только при успехе), отметка успешной уборки не пишется.
+     */
+    fun pruneSkipped(
+        nowMillis: Long,
+        existingAlarmIds: Set<Long>,
+        windowMs: Long = FiringPolicy.FRESHNESS_WINDOW_MS,
+    ): Boolean = synchronized(LOCK) {
+        val store = skipStore()
+        val result = pruneSkipMarkers(
+            // Финальный гейт F-C5-1: читается ЗДЕСЬ, под store LOCK.
+            planConfirmed = planState.isConfirmed,
+            readMarkers = { store.read() },
+            readPlanPairs = { planPairs(readBaseLocked()) },
+            existingAlarmIds = existingAlarmIds,
+            nowMillis = nowMillis,
+            persist = { next -> store.write(next) },
+            windowMs = windowMs,
+        )
+        when (result.status) {
+            SkipPruneStatus.PlanNotConfirmed -> Log.w(
+                TAG,
+                "skip-маркеры: план не подтверждён записью (commit=false) — уборка отменена",
+            )
+
+            SkipPruneStatus.WriteFailed -> Log.w(
+                TAG,
+                "skip-маркеры: уборка не подтверждена (commit=false) — оставлено прежнее состояние",
+            )
+
+            SkipPruneStatus.Saved -> Log.i(
+                TAG,
+                "skip-маркеры: убрано ${result.removedCount} (retention)",
+            )
+
+            SkipPruneStatus.NothingToRemove -> Unit
+        }
+        return@synchronized result.status.isClean
+    }
+
+    /**
+     * A3.4 (C4): отметка последней **успешной** уборки маркеров (wall clock, мс) или `null`.
+     *
+     * Живёт в device-protected prefs рядом с планом: доступна в обоих режимах и переживает процесс/
+     * ребут. Откат часов не мешает обслуживанию — [SkipMaintenance.isDue] считает такую отметку due.
+     */
+    fun readMaintenanceStamp(): Long? = synchronized(LOCK) {
+        stampState.read {
+            if (prefs.contains(KEY_MAINTENANCE)) prefs.getLong(KEY_MAINTENANCE, 0L) else null
+        }
+    }
+
+    /**
+     * Записать отметку успешной уборки. `false` — запись не подтверждена: тогда следующий запуск
+     * снова due, а уборка повторится идемпотентно (неуспех не выдаём за успех).
+     */
+    fun writeMaintenanceStamp(atMillis: Long): Boolean = synchronized(LOCK) {
+        val ok = prefs.edit().putLong(KEY_MAINTENANCE, atMillis).commit()
+        // A3.4 (R-C4-2): подтверждённую отметку двигаем только при успешной записи. При commit=false
+        // память prefs уже содержит новое значение, но throttle по нему включать нельзя — иначе
+        // неуспех превращался бы в «уборка сделана», и повтор бы не случился.
+        stampState.onWrite(ok, atMillis)
+        if (!ok) Log.w(TAG, "DirectBootAlarmStore: отметка уборки не записана (commit=false)")
+        ok
+    }
+
     // --- вспомогательные чтения/записи: вызывать ТОЛЬКО под замком [LOCK] ---
 
     private fun readBaseLocked(): List<CachedAlarm> = decodeLocked(KEY)
@@ -295,17 +462,37 @@ class DirectBootAlarmStore(context: Context) {
         // AUD-14 (R-06): явный commit() — результат проверяется, чтобы не выдать «сохранено»
         // при отказе записи (KTX edit(commit = true) возвращает Unit).
         val ok = prefs.edit().putString(KEY, DirectBootAlarmCacheCodec.encode(alarms)).commit()
+        // A3.4 (R-C4-1): commit=false уже изменил prefs В ПАМЯТИ — подтверждённость плана
+        // запоминаем отдельно, иначе уборка маркеров опёрлась бы на план, которого нет на диске.
+        planState.onWrite(ok)
         if (!ok) Log.w(TAG, "DirectBootAlarmStore: план срабатываний не записан (commit=false)")
         return ok
     }
 
+    /**
+     * A3.4 (R-C4-1): можно ли доверять плану в памяти как подтверждённому.
+     *
+     * `true` — план либо ещё не писали в этом процессе (память загружена с диска), либо последняя
+     * запись подтверждена. `false` — последняя запись плана не подтвердилась: память могла разойтись
+     * с диском, и уборка маркеров по такому плану запрещена (после ребута диск вернёт прежний план).
+     */
+    fun planConfirmed(): Boolean = synchronized(LOCK) { planState.isConfirmed }
+
     private fun readSnoozesLocked(): List<CachedAlarm> = decodeLocked(KEY_SNOOZE)
 
-    private fun writeSnoozesLocked(snoozes: List<CachedAlarm>) {
-        prefs.edit(commit = true) { putString(KEY_SNOOZE, DirectBootAlarmCacheCodec.encode(snoozes)) }
+    private fun writeSnoozesLocked(snoozes: List<CachedAlarm>): Boolean {
+        val ok = prefs.edit().putString(KEY_SNOOZE, DirectBootAlarmCacheCodec.encode(snoozes)).commit()
+        if (!ok) Log.w(TAG, "DirectBootAlarmStore: snooze cache not written (commit=false)")
+        return ok
     }
 
     private fun readMissedLocked(): List<CachedAlarm> = decodeLocked(KEY_MISSED)
+
+    /** Legacy: старый SharedPreferences-ключ `skipped_v1` (initial при отсутствии файла). */
+    private fun readSkippedLocked(): List<SkippedMarker> =
+        prefs.getString(KEY_SKIPPED, null)
+            ?.let { DirectBootSkipCodec.decodeOrNull(it) }
+            ?: emptyList()
 
     private fun readFiredOneShotsLocked(): Set<String> =
         prefs.getStringSet(KEY_FIRED_ONESHOT, emptySet()).orEmpty()
@@ -319,7 +506,28 @@ class DirectBootAlarmStore(context: Context) {
             ?.let { DirectBootAlarmCacheCodec.decodeOrNull(it) }
             ?: emptyList()
 
-    private companion object {
+    /**
+     * Глобальный (на процесс) атомарный файловый skip-store. Инициализируется с диска один раз;
+     * legacy `skipped_v1` из SharedPreferences передаётся как initial и используется только если
+     * файла ещё нет (первая успешная запись перенесёт его в файл). Старое представление не удаляется.
+     */
+    private fun skipStore(): DirectBootSkipStore {
+        sharedSkipStore?.let { return it }
+        val store = DirectBootSkipStore(
+            directory = deDir,
+            maxMarkers = MAX_SKIPPED_MARKERS,
+            legacy = readSkippedLocked(),
+            // Единственная точка публикации снимка для UI: initial с диска и каждая успешная запись.
+            onSnapshot = { snapshot -> skippedSnapshot.value = snapshot },
+        )
+        if (store.corrupted()) {
+            Log.w(TAG, "DirectBootAlarmStore: skip-файл повреждён — прочитан из backup/пусто")
+        }
+        sharedSkipStore = store
+        return store
+    }
+
+    internal companion object {
         /**
          * AUD-3: общий замок на ВСЕ экземпляры [DirectBootAlarmStore] (receiver/service/scheduler/
          * UI создают много объектов). [DirectBootEventBuffer] держит отдельный замок, хотя prefs-файл
@@ -333,6 +541,34 @@ class DirectBootAlarmStore(context: Context) {
         const val KEY_MISSED = "missed_v1"
         const val KEY_SNOOZE = "snoozes_v1"
         const val KEY_FIRED_ONESHOT = "fired_oneshot_v1"
+        const val KEY_SKIPPED = "skipped_v1"
+        const val KEY_MAINTENANCE = "maintenance_v1"
         const val MAX_MISSED = 10
+
+        /** A3: лимит skip-маркеров в device-protected файле (bounded storage). */
+        const val MAX_SKIPPED_MARKERS = 200
+
+        /**
+         * A3 (R1): глобальный (на процесс) атомарный файловый skip-store — общий для всех экземпляров
+         * [DirectBootAlarmStore] (receiver/scheduler/UI создают их много). Синхронизация — под [LOCK].
+         */
+        private var sharedSkipStore: DirectBootSkipStore? = null
+
+        /** A3.4 (R-C4-1): подтверждённость плана в памяти процесса (общая для всех экземпляров). */
+        private val planState = PlanWriteState()
+
+        /** A3.4 (R-C4-2): подтверждённая отметка успешной уборки (общая для всех экземпляров). */
+        private val stampState = ConfirmedStamp()
+
+        /**
+         * A4: подтверждённый снимок DE skip-маркеров для UI — один владелец на процесс.
+         * Начинается с [SkippedMarkersSnapshot.Loading]: до чтения файла пустой набор не выдаётся
+         * за «пропусков нет».
+         */
+        private val skippedSnapshot =
+            MutableStateFlow<SkippedMarkersSnapshot>(SkippedMarkersSnapshot.Loading)
+
+        /** Реактивный снимок DE-маркеров: обновляется только подтверждёнными мутациями store. */
+        val skippedMarkers: StateFlow<SkippedMarkersSnapshot> = skippedSnapshot.asStateFlow()
     }
 }

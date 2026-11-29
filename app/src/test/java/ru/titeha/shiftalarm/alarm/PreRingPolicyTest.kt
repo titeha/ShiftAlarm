@@ -208,6 +208,13 @@ class PreRingPolicyTest {
     assertEquals(listOf(2L), PreRingPolicy.disableTargets(2L, emptyList()))
   }
 
+  @Test
+  fun `A3 R4 - плашку группы снимаем только при полном успехе`() {
+    assertTrue(PreRingPolicy.shouldDismissGroupNotification(emptyList()))
+    assertFalse(PreRingPolicy.shouldDismissGroupNotification(listOf(2L)))
+    assertFalse(PreRingPolicy.shouldDismissGroupNotification(listOf(1L, 2L)))
+  }
+
   // --- Пропуск текущего звонка (вариант Б): решение по одному будильнику ---
 
   private fun recurring() = AlarmEntity(mode = AlarmEntity.MODE_WEEKLY, daysMask = 1)
@@ -228,6 +235,20 @@ class PreRingPolicyTest {
       PreRingPolicy.DisableAction.CompleteOneShot,
       PreRingPolicy.disableAction(oneShot(), PreRingPolicy.DisableDecision.DisableAlarm)
     )
+  }
+
+  @Test
+  fun `A3-3 разовый с deleteAfterFiring и без него завершается одинаково`() {
+    // Обе ветки Room (удалить/выключить) ведут к немедленному снятию из системного и DE-плана.
+    listOf(true, false).forEach { deleteAfterFiring ->
+      assertEquals(
+        PreRingPolicy.DisableAction.CompleteOneShot,
+        PreRingPolicy.disableAction(
+          oneShot(deleteAfterFiring = deleteAfterFiring),
+          PreRingPolicy.DisableDecision.DisableAlarm,
+        ),
+      )
+    }
   }
 
   @Test

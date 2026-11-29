@@ -20,6 +20,7 @@ class AlarmFireValidatorTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = millis(triggerAt),
+      nowMillis = millis(triggerAt),
       zoneId = zoneId
     )
 
@@ -36,6 +37,7 @@ class AlarmFireValidatorTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = millis(triggerAt),
+      nowMillis = millis(triggerAt),
       zoneId = zoneId
     )
 
@@ -57,6 +59,7 @@ class AlarmFireValidatorTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = millis(oldTriggerAt),
+      nowMillis = millis(oldTriggerAt),
       zoneId = zoneId
     )
 
@@ -72,6 +75,7 @@ class AlarmFireValidatorTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = AlarmFireValidator.MISSING_TRIGGER_AT_MILLIS,
+      nowMillis = millis(LocalDateTime.of(2026, 6, 24, 7, 0)),
       zoneId = zoneId
     )
 
@@ -87,10 +91,60 @@ class AlarmFireValidatorTest {
       periods = emptyList(),
       overrides = emptyList(),
       scheduledTriggerAtMillis = AlarmFireValidator.MISSING_TRIGGER_AT_MILLIS,
+      nowMillis = millis(LocalDateTime.of(2026, 6, 24, 7, 0)),
       zoneId = zoneId
     )
 
     assertFalse(result)
+  }
+
+  // --- A3.4 (C2): единое окно актуальности ---
+
+  private fun ringing(
+    scheduledTriggerAtMillis: Long,
+    nowMillis: Long,
+    enabled: Boolean = true,
+  ): Boolean = AlarmFireValidator.shouldStartRinging(
+    alarm = weeklyAlarm(hour = 7, minute = 0, enabled = enabled),
+    periods = emptyList(),
+    overrides = emptyList(),
+    scheduledTriggerAtMillis = scheduledTriggerAtMillis,
+    nowMillis = nowMillis,
+    zoneId = zoneId
+  )
+
+  @Test
+  fun `A3-4 опоздание в пределах окна звонит`() {
+    val triggerAt = millis(LocalDateTime.of(2026, 6, 24, 7, 0))
+    assertTrue(ringing(triggerAt, nowMillis = triggerAt))
+    assertTrue(ringing(triggerAt, nowMillis = triggerAt + 5 * 60_000L))
+    assertTrue(ringing(triggerAt, nowMillis = triggerAt + FiringPolicy.FRESHNESS_WINDOW_MS - 1))
+  }
+
+  @Test
+  fun `A3-4 граница окна и опоздание сверх окна отклоняются`() {
+    val triggerAt = millis(LocalDateTime.of(2026, 6, 24, 7, 0))
+    // D3: T + W == now — уже истекшее срабатывание (то же сравнение, что разрешает очистку маркера).
+    assertFalse(ringing(triggerAt, nowMillis = triggerAt + FiringPolicy.FRESHNESS_WINDOW_MS))
+    assertFalse(ringing(triggerAt, nowMillis = triggerAt + FiringPolicy.FRESHNESS_WINDOW_MS + 1))
+  }
+
+  @Test
+  fun `A3-4 legacy intent не зависит от окна актуальности`() {
+    // Идентичности нет — свежесть не к чему применить; решение остаётся за enabled (D6).
+    assertTrue(
+      ringing(
+        AlarmFireValidator.MISSING_TRIGGER_AT_MILLIS,
+        nowMillis = millis(LocalDateTime.of(2030, 1, 1, 0, 0)),
+      )
+    )
+  }
+
+  @Test
+  fun `A3-4 будущее время срабатывания не считается просроченным`() {
+    val triggerAt = millis(LocalDateTime.of(2026, 6, 24, 7, 0))
+    assertFalse(FiringPolicy.isExpired(triggerAt, nowMillis = triggerAt - 60_000L))
+    assertFalse(FiringPolicy.isExpired(triggerAt, nowMillis = triggerAt + 60_000L))
   }
 
   private fun weeklyAlarm(

@@ -1,0 +1,2 @@
+# Файлы проектных Pi-скиллов читаются bash и парсером frontmatter: держим LF независимо от core.autocrlf.
+.pi/skills/** text eol=lf

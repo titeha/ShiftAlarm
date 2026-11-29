@@ -60,6 +60,19 @@ class AlarmTimesSkipTest {
   }
 
   @Test
+  fun `прошедший skip-маркер не влияет на будущее срабатывание`() {
+    // Безопасность очистки (контракт A3.1): cleanupSkippedOlderThan удаляет маркеры по границе
+    // triggerAtMillis < cutoff, но даже если прошедший маркер задержался в skip-store, расчёт
+    // не должен на него реагировать — AlarmTimes.next ищет строго после from, поэтому вчерашний
+    // пропуск не сдвигает ближайшее будущее срабатывание.
+    val next = AlarmTimes.nextUnskipped(
+      weekly(), emptyList(), emptyList(), at(wed, 6, 0),
+      skippedMillis = skippedMillis(at(wed.minusDays(1), 7, 0))
+    )
+    assertEquals(at(wed, 7, 0), next)
+  }
+
+  @Test
   fun `разовый без пропуска возвращает единственное срабатывание`() {
     val next = AlarmTimes.nextUnskipped(weekly(mask = 0), emptyList(), emptyList(), at(wed, 6, 0))
     assertEquals(at(wed, 7, 0), next)

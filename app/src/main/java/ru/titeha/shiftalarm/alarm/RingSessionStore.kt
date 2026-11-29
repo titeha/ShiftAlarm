@@ -85,12 +85,12 @@ class RingSessionStore(context: Context) {
     }
 
     /** Вставить/обновить сессию (по alarmId). AUD-3: RMW под общим замком, `commit()`. */
-    fun put(session: RingSessionState) = synchronized(LOCK) {
+    fun put(session: RingSessionState): Boolean = synchronized(LOCK) {
         writeLocked(withSession(allLocked(), session))
     }
 
     /** Удалить сессию будильника. AUD-3: RMW под общим замком, `commit()`. */
-    fun remove(alarmId: Long) = synchronized(LOCK) {
+    fun remove(alarmId: Long): Boolean = synchronized(LOCK) {
         writeLocked(withoutSession(allLocked(), alarmId))
     }
 

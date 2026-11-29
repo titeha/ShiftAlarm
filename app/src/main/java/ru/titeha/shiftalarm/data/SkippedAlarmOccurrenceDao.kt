@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
 
 /**
  * Хранилище пропущенных срабатываний (см. [SkippedAlarmOccurrence]).
@@ -28,6 +29,10 @@ interface SkippedAlarmOccurrenceDao {
       "WHERE alarmId = :alarmId AND triggerAtMillis = :triggerAtMillis"
   )
   suspend fun delete(alarmId: Long, triggerAtMillis: Long)
+
+  /** Все пропущенные срабатывания всех будильников (живой поток) — для превью «след:». */
+  @Query("SELECT * FROM skipped_alarm_occurrences")
+  fun observeAll(): Flow<List<SkippedAlarmOccurrence>>
 
   /** Пропущенные срабатывания будильника по возрастанию времени. */
   @Query(

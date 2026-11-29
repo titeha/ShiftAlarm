@@ -6,6 +6,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,8 +21,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.titeha.shiftalarm.alarm.AlarmScheduler
+import ru.titeha.shiftalarm.alarm.DirectBootAlarmStore
 import ru.titeha.shiftalarm.alarm.RingSessionController
+import ru.titeha.shiftalarm.alarm.SkippedMarkersSnapshot
+import ru.titeha.shiftalarm.alarm.SkippedUnion
 import ru.titeha.shiftalarm.data.AlarmEntity
 import ru.titeha.shiftalarm.data.AlarmEventLog
 import ru.titeha.shiftalarm.data.AlarmEventType
@@ -29,6 +34,7 @@ import ru.titeha.shiftalarm.data.AlarmOverride
 import ru.titeha.shiftalarm.data.AlarmPeriod
 import ru.titeha.shiftalarm.data.AlarmRepository
 import ru.titeha.shiftalarm.data.HolidayCalendarRepository
+import ru.titeha.shiftalarm.data.SkippedAlarmOccurrence
 import ru.titeha.shiftalarm.data.SettingsStore
 import ru.titeha.shiftalarm.schedule.WorkWeekPreset
 
@@ -36,8 +42,71 @@ import ru.titeha.shiftalarm.schedule.WorkWeekPreset
 data class AlarmListUiState(
     val alarms: List<AlarmEntity> = emptyList(),
     val periodsByAlarm: Map<Long, List<AlarmPeriod>> = emptyMap(),
-    val overridesByAlarm: Map<Long, List<AlarmOverride>> = emptyMap()
+    val overridesByAlarm: Map<Long, List<AlarmOverride>> = emptyMap(),
+    /**
+     * Пропущенные срабатывания по будильникам (CE ∪ DE, epoch millis) — вход превью «след:».
+     * Пустой набор не значит «пропусков нет»: смотри [skippedMarkers].
+     */
+    val skippedMillisByAlarm: Map<Long, Set<Long>> = emptyMap(),
+    /** Снимок DE-маркеров: пока не загружен или недоступен, превью не выдаёт догадку за факт. */
+    val skippedMarkers: SkippedMarkersSnapshot = SkippedMarkersSnapshot.Loading,
 )
+
+/**
+ * Сборка состояния списка — единственное место, где CE-пропуски (Room) объединяются с
+ * подтверждённым снимком DE-маркеров ([SkippedUnion]). Пока снимок не загружен или повреждён,
+ * пропуски пусты, а [AlarmListUiState.skippedMarkers] говорит UI «показать ожидание/неизвестность»,
+ * а не старое T как достоверный план.
+ */
+internal fun alarmListUiStates(
+    alarms: Flow<List<AlarmEntity>>,
+    periods: Flow<List<AlarmPeriod>>,
+    overrides: Flow<List<AlarmOverride>>,
+    ceSkipped: Flow<List<SkippedAlarmOccurrence>>,
+    deSkipped: Flow<SkippedMarkersSnapshot>,
+): Flow<AlarmListUiState> =
+    combine(alarms, periods, overrides, ceSkipped, deSkipped) { alarmList, periodList, overrideList, ce, de ->
+        AlarmListUiState(
+            alarms = alarmList,
+            periodsByAlarm = periodList.groupBy { it.alarmId },
+            overridesByAlarm = overrideList.groupBy { it.alarmId },
+            skippedMillisByAlarm = when (de) {
+                is SkippedMarkersSnapshot.Loaded -> SkippedUnion.byAlarm(ce, de.markers)
+
+                SkippedMarkersSnapshot.Loading,
+                SkippedMarkersSnapshot.Unavailable -> emptyMap()
+            },
+            skippedMarkers = de,
+        )
+    }
+
+/**
+ * A5: текст результата настройки «Рабочая неделя». Успех сообщается только после
+ * подтверждённого перепланирования; [rescheduleFailures] == null — перепланирование не выполнено.
+ */
+internal fun workWeekMessage(title: String, rescheduleFailures: Int?): String = when {
+    rescheduleFailures == null -> WORK_WEEK_RESCHEDULE_INCOMPLETE
+    rescheduleFailures > 0 ->
+        "Рабочая неделя сохранена, но не перепланировано будильников: $rescheduleFailures"
+
+    else -> "Рабочая неделя: $title"
+}
+
+/** A5: ошибка массового перепланирования видна вызывающему слою (null — операция не выполнена). */
+internal fun rescheduleFailureMessage(failedCount: Int?): String =
+    if (failedCount == null) {
+        RESCHEDULE_INCOMPLETE
+    } else {
+        "Не удалось перепланировать будильники: $failedCount"
+    }
+
+internal const val WORK_WEEK_NOT_SAVED = "Рабочая неделя: не удалось сохранить настройку"
+
+internal const val WORK_WEEK_RESCHEDULE_INCOMPLETE =
+    "Рабочая неделя сохранена, но сигналы не перепланированы — проверьте будильники"
+
+internal const val RESCHEDULE_INCOMPLETE =
+    "Не удалось перепланировать будильники — проверьте их в списке"
 
 /**
  * ViewModel экрана списка: держит потоки Room и операции над будильниками.
@@ -51,18 +120,20 @@ class AlarmListViewModel(
 ) : AndroidViewModel(app) {
     private val repo = AlarmRepository(app)
 
+    private val directBootStore = DirectBootAlarmStore(app)
+
+    /**
+     * Единственный владелец снимка DE-маркеров для списка: [DirectBootAlarmStore.skippedMarkers].
+     * VM только просит перечитать файл (старт/resume) — публикацию делает сам store.
+     */
     val uiState: StateFlow<AlarmListUiState> =
-        combine(
-            repo.all,
-            repo.allPeriods,
-            repo.allOverrides
-        ) { alarms, periods, overrides ->
-            AlarmListUiState(
-                alarms = alarms,
-                periodsByAlarm = periods.groupBy { it.alarmId },
-                overridesByAlarm = overrides.groupBy { it.alarmId }
-            )
-        }.stateIn(
+        alarmListUiStates(
+            alarms = repo.all,
+            periods = repo.allPeriods,
+            overrides = repo.allOverrides,
+            ceSkipped = repo.allSkipped,
+            deSkipped = DirectBootAlarmStore.skippedMarkers,
+        ).stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5_000),
             AlarmListUiState()
@@ -122,6 +193,9 @@ class AlarmListViewModel(
     private var editorPersistenceJob: Job? = null
 
     init {
+        // Начальный снимок DE-маркеров и reconciliation после process restart.
+        refreshSkippedMarkers()
+
         val encoded =
             savedStateHandle.get<String>(EDITOR_SESSION_KEY)
 
@@ -138,6 +212,21 @@ class AlarmListViewModel(
                     "Сохранённый черновик редактора повреждён и был удалён"
                 )
             }
+        }
+    }
+
+    /**
+     * Перечитать DE skip-маркеры с диска (старт процесса, возврат на экран) и опубликовать
+     * подтверждённый снимок. Файловое чтение — только в IO: не блокируем main thread.
+     */
+    fun refreshSkippedMarkers() = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            directBootStore.refreshSkippedSnapshot()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // Снимок остаётся прежним (Loading/Unavailable): UI не покажет старое T как достоверное.
+            Log.w(TAG, "Не удалось перечитать DE skip-маркеры", error)
         }
     }
 
@@ -402,16 +491,37 @@ class AlarmListViewModel(
      * настройка влияет на следующий звонок, поэтому записи мало — нужно обновить AlarmManager.
      * Путь массовый (как [AlarmScheduler.rescheduleAll] при старте), периоды и правки
      * перечитываются из БД.
+     *
+     * A5: сообщение об успехе — только после подтверждённого перепланирования; ошибка сохранения
+     * или перепланирования видна пользователю и не превращается в «сохранено/успешно».
      */
     fun applyWorkWeek(preset: WorkWeekPreset, customMask: Int) = viewModelScope.launch {
-        SettingsStore(context()).setWorkWeek(preset, customMask)
-        AlarmScheduler.rescheduleAll(context(), repo)
-        _userMessages.send("Рабочая неделя: ${preset.title}")
+        val message = updateWorkWeek(
+            title = preset.title,
+            save = { withContext(Dispatchers.IO) { SettingsStore(context()).setWorkWeek(preset, customMask) } },
+            reschedule = { AlarmScheduler.rescheduleAll(context(), repo).failedCount },
+            onError = { Log.e(TAG, "Не удалось применить рабочую неделю", it) },
+        )
+        _userMessages.send(message)
     }
 
-    /** Перепланировать все включённые будильники (NF1: тумблер плашки за час до звонка). */
+    /**
+     * Перепланировать все включённые будильники (NF1: тумблер плашки за час до звонка).
+     * A5: отказ не глотается — пользователю сообщается, какие будильники не перепланированы.
+     */
     fun rescheduleAll() = viewModelScope.launch {
-        AlarmScheduler.rescheduleAll(context(), repo)
+        val failedCount = try {
+            AlarmScheduler.rescheduleAll(context(), repo).failedCount
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Не удалось перепланировать будильники", error)
+            null
+        }
+
+        if (failedCount != 0) {
+            _userMessages.send(rescheduleFailureMessage(failedCount))
+        }
     }
 
     /**

@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import ru.titeha.shiftalarm.AlarmActivity
@@ -78,7 +79,7 @@ object AlarmScheduler {
   private const val SCHEDULED_REPEAT_WINDOW_MS = 10L * 60 * 1000
 
   /** Грейс для перевыставления просроченного за время ребута звонка при locked boot (мс). */
-  private const val LOCKED_BOOT_OVERDUE_GRACE_MS = 30L * 60L * 1000L
+  private const val LOCKED_BOOT_OVERDUE_GRACE_MS = FiringPolicy.FRESHNESS_WINDOW_MS
 
   /**
    * Запланировать, подгрузив периоды отпуска и правки календаря из репозитория.
@@ -213,6 +214,40 @@ object AlarmScheduler {
     }
   }
 
+  /**
+   * A3: согласовать CE-зеркало с DE skip-маркерами после DE-success/CE-failure. Добавляет в Room
+   * только будущие маркеры (`triggerAtMillis >= now`), которых ещё нет в CE: прошедшие маркеры
+   * защищает сам DE (union читает его напрямую), а CE-cleanup ниже удалил бы их в тот же цикл —
+   * репликация прошедших только гоняла бы записи вхолостую. Удалённые будильники не восстанавливаются.
+   */
+  private suspend fun reconcileSkipped(context: Context, repo: AlarmRepository) {
+    val now = System.currentTimeMillis()
+    val store = DirectBootAlarmStore(context)
+    store.readSkipped().forEach { marker ->
+      try {
+        when (
+          reconcileSkipDecision(
+            marker = marker,
+            alarmExists = repo.byId(marker.alarmId) != null,
+            nowMillis = now,
+          )
+        ) {
+          ReconcileSkipAction.Skip -> Unit
+          ReconcileSkipAction.AddToCe ->
+            if (!repo.isSkipped(marker.alarmId, marker.triggerAtMillis)) {
+              repo.addSkipped(marker.alarmId, marker.triggerAtMillis)
+            }
+        }
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Exception) {
+        // R3: ошибка одного маркера (например, FK при конкурентном удалении будильника) не должна
+        // останавливать пересборку общего DE-плана.
+        Log.w(TAG, "reconcile skip id=${marker.alarmId} не удался", error)
+      }
+    }
+  }
+
   private suspend fun rescheduleAllLocked(
     context: Context,
     repo: AlarmRepository,
@@ -292,10 +327,19 @@ object AlarmScheduler {
    * Собрать пропущенные звонки из старого DE-кэша (TL02). Вызывается в начале rescheduleAll —
    * до перезаписей кэша циклом перепланирования. Безопасно вызывать повторно: после первой
    * перезаписи просроченных записей в кэше нет.
+   *
+   * A3 (D2): просроченные записи, помеченные DE skip-маркером, НЕ считаются пропущенными —
+   * пользовательский skip не превращается в ложную missed-карточку.
    */
   fun collectMissed(context: Context) {
     val store = DirectBootAlarmStore(context)
-    val stale = staleMissed(store.read(), System.currentTimeMillis(), MISS_GRACE_MS)
+    val skipped = skippedPairs(store.readSkipped())
+    val stale = missedExcludingSkipped(
+      store.read(),
+      skipped,
+      System.currentTimeMillis(),
+      MISS_GRACE_MS
+    )
     if (stale.isEmpty()) return
     // Идемпотентность: повторный вызов до перезаписи кэша не должен дублировать карточки пропусков.
     val known = store.readMissed().map { it.alarmId to it.triggerAtMillis }.toSet()
@@ -304,10 +348,16 @@ object AlarmScheduler {
 
   /**
    * AUD-2: поставить ближайшее будущее срабатывание будильника из device-protected плана — без
-   * обращения к Room (locked-путь). true — сигнал поставлен; false — будущих записей нет.
+   * обращения к Room (locked-путь). A3: помеченные skip-маркером срабатывания пропускаются.
+   * true — сигнал поставлен; false — будущих непропущенных записей нет.
    */
   fun scheduleNextFromCache(context: Context, alarmId: Long, nowMillis: Long): Boolean {
-    val next = nextCached(DirectBootAlarmStore(context).read(), alarmId, nowMillis) ?: return false
+    val store = DirectBootAlarmStore(context)
+    val skipped = store.readSkipped()
+      .filter { it.alarmId == alarmId }
+      .map { it.triggerAtMillis }
+      .toSet()
+    val next = nextCachedUnskipped(store.read(), alarmId, nowMillis, skipped) ?: return false
     return scheduleAt(context = context, alarmId = alarmId, triggerAtMillis = next.triggerAtMillis)
   }
 
@@ -333,8 +383,8 @@ object AlarmScheduler {
   }
 
   /**
-   * Ближайшее НЕпропущенное срабатывание будильника (LocalDateTime). Читает skip-множество
-   * ([AlarmRepository.skippedFor]) один раз и делегирует чистой логике [AlarmTimes.nextUnskipped].
+   * Ближайшее НЕпропущенное срабатывание будильника (LocalDateTime). Читает union CE+DE skip-множества
+   * ([skippedUnion]) один раз и делегирует чистой логике [AlarmTimes.nextUnskipped].
    */
   private suspend fun nextUnskipped(
     context: Context,
@@ -343,7 +393,7 @@ object AlarmScheduler {
     periods: List<AlarmPeriod>,
     overrides: List<ScheduleOverrides.DayOverride>,
   ): LocalDateTime? {
-    val skipped = repo.skippedFor(alarm.id).toSet()
+    val skipped = skippedUnion(context, repo, alarm.id)
     return AlarmTimes.nextUnskipped(
       alarm = alarm,
       periods = periods,
@@ -355,12 +405,37 @@ object AlarmScheduler {
   }
 
   /**
+   * A3: union CE+DE пропущенных срабатываний будильника (epoch millis). Логика объединения —
+   * [SkippedUnion] (общий владелец с UI). CE Room — зеркало, DE-маркер — recovery authority;
+   * ни один путь не должен разрешить trigger, помеченный в любом из хранилищ. DE читается напрямую
+   * (SharedPreferences/файл, синхронно) — доступно и до разблокировки.
+   */
+  private suspend fun skippedUnion(
+    context: Context,
+    repo: AlarmRepository,
+    alarmId: Long,
+  ): Set<Long> = SkippedUnion.millis(
+    ceMillis = repo.skippedFor(alarmId),
+    deMarkers = DirectBootAlarmStore(context).readSkipped(),
+    alarmId = alarmId,
+  )
+
+  /**
    * Поставить системный сигнal на [triggerAtMillis]. Возвращает false, если ОС отказала из-за
    * отсутствия разрешения на точные будильники (`SecurityException`, API 31-32) — тогда планировщик
    * не роняем (готовность уже ведёт в настройки), а событие фиксирует вызывающий код (журналом,
    * который недоступен при locked boot). true — сигнал поставлен.
+   *
+   * A3.4 (C2): [identityAtMillis] — исходное T события, оно уходит в extra и не меняется, даже если
+   * сигнал ставится «на сейчас» (просроченная запись при locked rearm). Так маркер на T продолжает
+   * совпадать с доставкой.
    */
-  fun scheduleAt(context: Context, alarmId: Long, triggerAtMillis: Long): Boolean {
+  fun scheduleAt(
+    context: Context,
+    alarmId: Long,
+    triggerAtMillis: Long,
+    identityAtMillis: Long = triggerAtMillis,
+  ): Boolean {
     val alarmManager = context.getSystemService(AlarmManager::class.java)
 
     val show = PendingIntent.getActivity(
@@ -378,7 +453,7 @@ object AlarmScheduler {
         firePendingIntent(
           context = context,
           alarmId = alarmId,
-          triggerAtMillis = triggerAtMillis
+          triggerAtMillis = identityAtMillis
         )
       )
       true
@@ -393,6 +468,12 @@ object AlarmScheduler {
   }
 
   fun cancel(context: Context, alarmId: Long) {
+    cancelRing(context, alarmId)
+    cancelPreRing(context, alarmId)
+  }
+
+  /** Снять только системный звонок будильника (без пред-сигнала и без плашки). */
+  private fun cancelRing(context: Context, alarmId: Long) {
     context.getSystemService(AlarmManager::class.java).cancel(
       firePendingIntent(
         context = context,
@@ -400,7 +481,25 @@ object AlarmScheduler {
         triggerAtMillis = NO_TRIGGER_AT_MILLIS
       )
     )
-    cancelPreRing(context, alarmId)
+  }
+
+  /**
+   * A3.3: немедленно снять участника группы, который больше не должен звонить (принятый
+   * `CompleteOneShot`, удалённый участник): системный сигнал + все его записи в DE-плане.
+   *
+   * Зачем отдельно от [reschedule]: действие из плашки для группы завершает участников по одному,
+   * а `reschedule` выполняется только при полном успехе группы. Если другой участник не принял
+   * skip, `rescheduleTasks` не выполняется и старый `setAlarmClock` на T остался бы выставленным:
+   * до разблокировки `AlarmReceiver` звонит по DE-плану, не читая Room, а `reArmFromCache`
+   * переставил бы ту же запись после ребута.
+   *
+   * Узкая операция: НЕ вызывает [reschedule]/`refreshDirectBootCache` и НЕ снимает плашку
+   * (`cancelPreRing` снял бы общую плашку группы по любому участнику, а она нужна как повторный
+   * путь для неуспешного участника). `false` — DE-план не подтвердил снятие записи.
+   */
+  fun releaseFinishedAlarm(context: Context, alarmId: Long): Boolean {
+    cancelRing(context, alarmId)
+    return DirectBootAlarmStore(context).removeAll(alarmId)
   }
 
   /**
@@ -497,23 +596,38 @@ object AlarmScheduler {
     val alarmManager = context.getSystemService(AlarmManager::class.java)
     val info = AlarmManager.AlarmClockInfo(atMillis, snoozeShowPendingIntent(context, alarmId))
 
-    return try {
-      alarmManager.setAlarmClock(info, snoozeFirePendingIntent(context, alarmId, atMillis, label))
-      DirectBootAlarmStore(context).putSnooze(
-        CachedAlarm(alarmId = alarmId, triggerAtMillis = atMillis, label = label)
-      )
-      true
-    } catch (error: SecurityException) {
-      Log.e(TAG, "Не удалось поставить снуз id=$alarmId: нет разрешения на точные будильники", error)
-      false
-    }
+    return confirmedSnooze(
+      schedule = {
+        alarmManager.setAlarmClock(info, snoozeFirePendingIntent(context, alarmId, atMillis, label))
+        true
+      },
+      persist = {
+        DirectBootAlarmStore(context).putSnooze(
+          CachedAlarm(alarmId = alarmId, triggerAtMillis = atMillis, label = label)
+        )
+      },
+      cleanup = { cancelSnooze(context, alarmId) },
+      cleanupFailed = { Log.e(TAG, "Снуз id=$alarmId отклонён; снятие не подтверждено") },
+    )
   }
 
-  /** Снять снуз-звонок будильника и убрать его из снуз-кэша. */
-  fun cancelSnooze(context: Context, alarmId: Long) {
-    context.getSystemService(AlarmManager::class.java)
-      .cancel(snoozeFirePendingIntent(context, alarmId, NO_TRIGGER_AT_MILLIS, ""))
-    DirectBootAlarmStore(context).removeSnooze(alarmId)
+  /** Both boundaries are attempted; false means cleanup is not confirmed. */
+  fun cancelSnooze(context: Context, alarmId: Long): Boolean {
+    val cancelled = try {
+      context.getSystemService(AlarmManager::class.java)
+        .cancel(snoozeFirePendingIntent(context, alarmId, NO_TRIGGER_AT_MILLIS, ""))
+      true
+    } catch (error: Exception) {
+      Log.e(TAG, "Не удалось отменить снуз id=$alarmId", error)
+      false
+    }
+    val removed = try {
+      DirectBootAlarmStore(context).removeSnooze(alarmId)
+    } catch (error: Exception) {
+      Log.e(TAG, "Не удалось удалить DE снуз id=$alarmId", error)
+      false
+    }
+    return cancelled && removed
   }
 
   /**
@@ -531,13 +645,15 @@ object AlarmScheduler {
     // AUD-14 (R-06): вся пересборка (чтение CE → построение → запись) под одним замком, чтобы
     // конкурентные rescheduleAll/reschedule не записали устаревший снимок последним.
     PLAN_MUTEX.withLock {
+      // A3: сначала добить CE-зеркало из DE-маркеров (DE-success/CE-failure reconciliation).
+      reconcileSkipped(context, repo)
       // AUD-2/B-04: единственная точка перезаписи кэша — пропуски собираем ДО неё (идемпотентно).
       collectMissed(context)
       // Пропущенные срабатывания НЕ удаляем в момент пропуска: запись должна пережить повторное
       // перепланирование в окне до времени звонка (иначе «пропущенное» срабатывание воскреснет на
-      // старте/разблокировке). Удаляем только те, чьё время уже прошло — они больше не нужны.
-      // Чистим здесь (пересборка идёт после любого перепланирования), чтобы таблица не росла бесконечно.
-      repo.cleanupSkippedOlderThan(System.currentTimeMillis())
+      // старте/разблокировке). CE-зеркало чистим по тому же окну, что и DE-маркеры (A3.4 C3):
+      // более ранняя чистка лишила бы unlocked-путь защиты у маркеров без DE-пары.
+      repo.cleanupSkippedOlderThan(ceCleanupCutoff(System.currentTimeMillis()))
 
       val store = DirectBootAlarmStore(context)
 
@@ -555,7 +671,7 @@ object AlarmScheduler {
         val oneShot = AlarmTimes.isOneShot(alarm)
         val periods = offPeriodsFor(repo, alarm)
         val overrides = overridesFor(repo, alarm)
-        val skipped = repo.skippedFor(alarm.id).toSet()
+        val skipped = skippedUnion(context, repo, alarm.id)
         val nextMillis = buildList {
           var cursor = now
           while (size < MAX_PLAN_PER_ALARM) {
@@ -584,7 +700,80 @@ object AlarmScheduler {
           )
         }
       }
+      // A3.4 (C3+C4): порядок «сначала план, потом маркер». Обслуживание проверяет подтверждённость
+      // плана само (`DirectBootAlarmStore.planConfirmed`), поэтому после `saved == false` вернётся
+      // PlanNotSaved и ничего не тронется (ни маркеры, ни отметка).
+      maintenanceLocked(context = context, repo = repo, force = false)
     }
+  }
+
+  /**
+   * A3.4 (C4): одна внеплановая безопасная уборка — для заполненной ёмкости маркеров.
+   *
+   * Берёт [PLAN_MUTEX] сам, поэтому вызывать его можно только снаружи: из `refreshDirectBootCache`
+   * (он уже держит этот mutex) нужно использовать [maintenanceLocked], иначе взаимная блокировка.
+   *
+   * Плашку pre-ring не трогает: ни `reschedule`, ни `schedulePreRing`, ни отмены уведомлений здесь
+   * нет, поэтому неуспешный участник группы сохраняет свой повторный путь.
+   */
+  suspend fun performMaintenance(
+    context: Context,
+    repo: AlarmRepository,
+    force: Boolean = true,
+  ): MaintenanceOutcome = PLAN_MUTEX.withLock {
+    // План не переписываем (это потянуло бы reschedule и снятие плашки). Подтверждённость плана в
+    // памяти проверяет сама уборка (R-C4-1): если последняя запись плана не подтвердилась, вернётся
+    // PlanNotSaved и ничего не будет удалено — «в памяти без T, на диске с T» больше не опасно.
+    maintenanceLocked(context = context, repo = repo, force = force)
+  }
+
+  /**
+   * A3.4 (C4): сердце обслуживания — решение «пора/не пора» ([runMaintenance]) с настоящими
+   * операциями: DE-план уже подтверждён, список будильников читается из Room, уборка и отметка —
+   * из device-protected хранилища. Вызывать только внутри [PLAN_MUTEX].
+   *
+   * Неуспех (план/чтение будильников/запись маркеров/запись отметки) — отдельный исход, а не
+   * «нечего делать»: отметка успеха не обновляется, диагностика пишется.
+   */
+  private suspend fun maintenanceLocked(
+    context: Context,
+    repo: AlarmRepository,
+    force: Boolean,
+  ): MaintenanceOutcome {
+    val store = DirectBootAlarmStore(context)
+    val now = System.currentTimeMillis()
+    val outcome = runMaintenance(
+      nowMillis = now,
+      stampMillis = store.readMaintenanceStamp(),
+      // R-C4-1: не константа, а проверенный факт «план в памяти подтверждён записью на диск».
+      planConfirmed = store.planConfirmed(),
+      readParentIds = {
+        try {
+          repo.allAlarmIds()
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Exception) {
+          // Ошибка чтения ≠ «будильников нет»: уборка отменяется целиком.
+          Log.w(TAG, "skip-маркеры: уборка пропущена — не удалось прочитать список будильников", error)
+          null
+        }
+      },
+      pruneMarkers = { parentIds -> store.pruneSkipped(now, parentIds) },
+      writeStamp = { atMillis -> store.writeMaintenanceStamp(atMillis) },
+      force = force,
+    )
+    // О неуспехе записи плана уже сообщено выше — не дублируем то же событие.
+    if (outcome.isFailure && outcome != MaintenanceOutcome.PlanNotSaved) {
+      Log.w(TAG, "skip-маркеры: обслуживание не завершено — $outcome")
+      runCatching {
+        AlarmEventLog(context).record(
+          AlarmEventType.ERROR,
+          "уборка skip-маркеров не завершена: $outcome",
+          System.currentTimeMillis(),
+        )
+      }
+    }
+    return outcome
   }
 
   /**
@@ -595,20 +784,26 @@ object AlarmScheduler {
   fun reArmFromCache(context: Context) {
     val now = System.currentTimeMillis()
     val store = DirectBootAlarmStore(context)
+    val skippedByAlarm = store.readSkipped().groupBy({ it.alarmId }, { it.triggerAtMillis })
 
     // AUD-2: на будильник в плане несколько записей, а PendingIntent у него один — выставляем
     // ближайшую допустимую запись каждого будильника (просроченные сверх грейса пропускаем).
+    // A3 (D1): записи, помеченные DE skip-маркером, не перевыставляются.
     store.read()
       .groupBy { it.alarmId }
       .forEach { (alarmId, entries) ->
-        val candidate = entries
-          .filter { it.triggerAtMillis >= now - LOCKED_BOOT_OVERDUE_GRACE_MS }
-          .minByOrNull { it.triggerAtMillis }
-          ?: return@forEach
+        val candidate = rearmCandidate(
+          entries = entries,
+          skippedMillis = skippedByAlarm[alarmId].orEmpty().toSet(),
+          nowMillis = now,
+          graceMs = LOCKED_BOOT_OVERDUE_GRACE_MS,
+        ) ?: return@forEach
         scheduleAt(
           context = context,
           alarmId = alarmId,
-          triggerAtMillis = maxOf(candidate.triggerAtMillis, now)
+          triggerAtMillis = FiringPolicy.rearmDeliveryMillis(candidate.triggerAtMillis, now),
+          // A3.4 (C2 §3.2): идентичность события — исходное T, а не время перевыставления.
+          identityAtMillis = candidate.triggerAtMillis,
         )
       }
 

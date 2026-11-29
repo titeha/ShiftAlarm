@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.UserManager
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -113,19 +114,29 @@ class AlarmReceiver : BroadcastReceiver() {
 
     val periods = periodsFor(repo, alarm)
     val overrides = overridesFor(repo, alarm)
+    val skippedMillis = skippedFor(context, repo, alarmId)
 
     val shouldRing = AlarmFireValidator.shouldStartRinging(
       alarm = alarm,
       periods = periods,
       overrides = overrides,
       scheduledTriggerAtMillis = scheduledTriggerAtMillis,
-      globalWeek = SettingsStore(context).globalWorkWeek()
+      nowMillis = nowMillis,
+      globalWeek = SettingsStore(context).globalWorkWeek(),
+      skippedMillis = skippedMillis,
     )
 
     if (!shouldRing) {
+      val reason = when {
+        !alarm.enabled -> "будильник выключен"
+        scheduledTriggerAtMillis in skippedMillis -> "пропущено из плашки"
+        FiringPolicy.isExpired(scheduledTriggerAtMillis, nowMillis) ->
+          "истекло — позже окна актуальности"
+        else -> "устаревшее срабатывание"
+      }
       AlarmEventLog(context).record(
         AlarmEventType.SKIPPED,
-        "id=$alarmId (устаревшее срабатывание или будильник выключен)",
+        "id=$alarmId ($reason)",
         nowMillis
       )
       // AUD-11 (R-03): отклонённый (устаревший/выключенный) firing — убираем РОВНО его запись из
@@ -136,9 +147,6 @@ class AlarmReceiver : BroadcastReceiver() {
       return
     }
 
-    AlarmEventLog(context).record(
-      AlarmEventType.FIRED, "id=$alarmId «${alarm.label}»", nowMillis
-    )
     // AUD-11 (R-03): убираем РОВНО сработавшую запись, СОХРАНЯЯ будущие записи плана. Для
     // повторяющегося будильника СРАЗУ (до AlarmService.start и до Room-перепланирования) ставим
     // следующее срабатывание из кэша — это recovery-план, если процесс/устройство оборвётся до
@@ -150,6 +158,23 @@ class AlarmReceiver : BroadcastReceiver() {
     if (repeating) {
       AlarmScheduler.scheduleNextFromCache(context, alarmId, nowMillis)
     }
+
+    // A3.4 (C1 §5.1): последняя проверка маркера непосредственно перед стартом звонка. Между ней и
+    // AlarmService.start нет suspend-точек, поэтому окно «сняли из плашки, пока шла проверка»
+    // сводится к минимуму. CE-зеркало здесь не читаем: DE-маркер — recovery authority и пишется
+    // первым; синхронное чтение CE потребовало бы suspend прямо перед стартом.
+    if (markerAppearedSinceCheck(context, alarmId, scheduledTriggerAtMillis)) {
+      AlarmEventLog(context).record(
+        AlarmEventType.SKIPPED,
+        "id=$alarmId (снято из плашки во время проверки)",
+        System.currentTimeMillis(),
+      )
+      return
+    }
+
+    AlarmEventLog(context).record(
+      AlarmEventType.FIRED, "id=$alarmId «${alarm.label}»", nowMillis
+    )
 
     AlarmService.start(context, alarm.id, alarm.label, firedAtMillis)
 
@@ -180,21 +205,52 @@ class AlarmReceiver : BroadcastReceiver() {
     scheduledTriggerAtMillis: Long
   ) {
     val now = System.currentTimeMillis()
+    val legacy = scheduledTriggerAtMillis == AlarmScheduler.NO_TRIGGER_AT_MILLIS
+    val store = DirectBootAlarmStore(context)
 
-    // Просроченный сверх грейса (ребут занял слишком долго или звонок давний) — не звоним;
-    // пропуск зафиксирует сверка при разблокировке / детект пропуска.
-    if (scheduledTriggerAtMillis != AlarmScheduler.NO_TRIGGER_AT_MILLIS &&
-      scheduledTriggerAtMillis < now - LOCKED_OVERDUE_GRACE_MS
-    ) {
-      Log.w(TAG, "Locked: срабатывание id=$alarmId просрочено сверх грейса — не звоним")
+    // A3.4 (D1/D3): то же окно актуальности, что и в unlocked-ветке. Просроченное сверх окна
+    // срабатывание (ребут занял слишком долго или звонок давний) не звоним.
+    // R-C2-1: armed сигнал уже потреблён этой доставкой, поэтому следующее срабатывание ставим тем
+    // же путём, что и в ветке маркера — иначе повторяющийся будильник замолчал бы до следующего
+    // boot/unlock/перепланирования. Запись самого T в плане не трогаем: карточку «пропущен» и раньше
+    // решал детектор по плану, поведение до C2 не меняется. Для разового следующей записи нет —
+    // повтор не создаётся (`nextCachedUnskipped` вернёт null).
+    if (FiringPolicy.isExpired(scheduledTriggerAtMillis, now)) {
+      Log.w(TAG, "Locked: срабатывание id=$alarmId просрочено сверх окна актуальности — не звоним")
       DirectBootEventBuffer(context).add(
-        AlarmEventType.SKIPPED.name, "id=$alarmId просрочено сверх грейса (locked)", now
+        AlarmEventType.SKIPPED.name, "id=$alarmId просрочено сверх окна актуальности (locked)", now
+      )
+      AlarmScheduler.scheduleNextFromCache(context, alarmId, now)
+      return
+    }
+
+    // A3: совпавший DE skip-маркер — пользователь снял это срабатывание из плашки (пропуск
+    // повторяющегося A3.2 или завершение разового A3.3, Q1): не звоним, убираем ровно firing T из
+    // DE-плана и ставим следующее допустимое срабатывание (без Room).
+    if (!legacy &&
+      store.readSkipped().any { it.alarmId == alarmId && it.triggerAtMillis == scheduledTriggerAtMillis }
+    ) {
+      Log.i(TAG, "Locked: срабатывание id=$alarmId снято пользователем (DE-маркер)")
+      DirectBootEventBuffer(context).add(
+        AlarmEventType.SKIPPED.name, "id=$alarmId срабатывание снято пользователем (locked)", now
+      )
+      store.removeFired(alarmId, scheduledTriggerAtMillis)
+      AlarmScheduler.scheduleNextFromCache(context, alarmId, now)
+      return
+    }
+
+    // A3.4 (D2): срабатывание должно быть тем, что актуальный DE-план ещё ожидает. Пустой или
+    // нечитаемый план — «не знаем» (fail-open): сбой кэша не должен глушить настоящий звонок.
+    val plan = store.read()
+    if (!legacy && !FiringPolicy.planAdmits(plan, alarmId, scheduledTriggerAtMillis)) {
+      Log.w(TAG, "Locked: срабатывания id=$alarmId нет в актуальном DE-плане — не звоним")
+      DirectBootEventBuffer(context).add(
+        AlarmEventType.SKIPPED.name, "id=$alarmId отсутствует в актуальном DE-плане (locked)", now
       )
       return
     }
 
-    val store = DirectBootAlarmStore(context)
-    val entry = store.read().firstOrNull { it.alarmId == alarmId }
+    val entry = plan.firstOrNull { it.alarmId == alarmId }
     val label = entry?.label.orEmpty()
 
     Log.i(TAG, "Locked: звоним по RingCache id=$alarmId")
@@ -218,6 +274,19 @@ class AlarmReceiver : BroadcastReceiver() {
     AlarmService.start(context, alarmId, label, scheduledTriggerAtMillis)
   }
 
+  /**
+   * A3.4 (C1 §5.1): появился ли DE-маркер для этого срабатывания после первой проверки. Вызывается
+   * непосредственно перед стартом звонка: между проверкой и `AlarmService.start` нет suspend-точек.
+   * Legacy-intent (идентичность неизвестна) не проверяем — сверять не с чем.
+   */
+  private fun markerAppearedSinceCheck(
+    context: Context,
+    alarmId: Long,
+    scheduledTriggerAtMillis: Long,
+  ): Boolean = scheduledTriggerAtMillis > 0 &&
+    DirectBootAlarmStore(context).readSkipped()
+      .any { it.alarmId == alarmId && it.triggerAtMillis == scheduledTriggerAtMillis }
+
   private suspend fun periodsFor(
     repo: AlarmRepository,
     alarm: AlarmEntity
@@ -238,6 +307,36 @@ class AlarmReceiver : BroadcastReceiver() {
   }
 
   /**
+   * Пропущенные срабатывания будильника (epoch millis) для барьера A2 — union CE+DE.
+   * Fail-open для CE-read (A2 сохраняется): сбой чтения БД не должен заглушить легитимный звонок.
+   * Успешно прочитанный DE-маркер обязан применяться (A3: DE — recovery authority, доступен и до
+   * разблокировки). [CancellationException] пробрасываем: отмену coroutine нельзя глотать (иначе
+   * звонок может стартовать уже после отмены обработки broadcast).
+   */
+  private suspend fun skippedFor(context: Context, repo: AlarmRepository, alarmId: Long): Set<Long> {
+    val ce = try {
+      repo.skippedFor(alarmId).toSet()
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Exception) {
+      Log.w(TAG, "Не удалось прочитать skip-store id=$alarmId — звонок не блокируем", error)
+      emptySet()
+    }
+
+    val de = runCatching {
+      DirectBootAlarmStore(context).readSkipped()
+        .filter { it.alarmId == alarmId }
+        .map { it.triggerAtMillis }
+        .toSet()
+    }.getOrElse { error ->
+      Log.w(TAG, "Не удалось прочитать DE skip-маркеры id=$alarmId", error)
+      emptySet()
+    }
+
+    return ce + de
+  }
+
+  /**
    * Разовый ли будильник — правило живёт в чистом слое ([AlarmTimes.isOneShot]), приёмник только
    * делегирует ему, чтобы «выключить/удалить после звонка» совпадало с тем, что посчитал движок.
    */
@@ -245,8 +344,5 @@ class AlarmReceiver : BroadcastReceiver() {
 
   private companion object {
     const val TAG = "AlarmReceiver"
-
-    /** Грейс для просроченного (за время ребута) звонка при locked boot: в пределах — звоним. */
-    const val LOCKED_OVERDUE_GRACE_MS = 30L * 60L * 1000L
   }
 }

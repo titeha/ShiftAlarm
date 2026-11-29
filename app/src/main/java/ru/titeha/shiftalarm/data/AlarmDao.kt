@@ -38,4 +38,8 @@ interface AlarmDao {
 
   @Query("DELETE FROM alarms WHERE id = :id")
   suspend fun deleteById(id: Long)
+
+  /** A3.4 (C3): id всех будильников — чтобы отличить осиротевший skip-маркер от защитного. */
+  @Query("SELECT id FROM alarms")
+  suspend fun allIds(): List<Long>
 }

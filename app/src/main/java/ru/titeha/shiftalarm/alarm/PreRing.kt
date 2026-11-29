@@ -150,6 +150,16 @@ object PreRingPolicy {
   fun shouldHandleAction(action: String?, preRingEnabled: Boolean): Boolean =
     preRingEnabled || action == PreRingReceiver.ACTION_DISABLE
 
+  /**
+   * A3 (R4): снимать ли общую плашку группы после действия «Выключить будильник». Уведомление на
+   * группу одно, поэтому при частичном отказе (хотя бы один участник не принял действие) плашку
+   * оставляем как повторный путь; иначе снимаем как раньше.
+   * A3.3: «действие не принято» — не только отклонённый skip повторяющегося, но и незафиксированное
+   * завершение разового.
+   */
+  fun shouldDismissGroupNotification(failedActionIds: Collection<Long>): Boolean =
+    failedActionIds.isEmpty()
+
   private const val NOTIFICATION_BASE = 10_000
   private const val NOTIFICATION_RANGE = 1_000_000
 }
@@ -224,8 +234,21 @@ class PreRingReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
           try {
             val repo = AlarmRepository(context)
+            // A3: id, для которых действие НЕ принято (DE-факт не зафиксирован) — их плашку не
+            // снимаем, чтобы остался повторный путь (см. контракт A3.2 п.2/5, A3.3 для one-shot).
+            val failedActionIds = mutableSetOf<Long>()
+            // Отложенное перепланирование: reschedule (schedulePreRing) снимает общую плашку,
+            // поэтому выполняем его только при полном успехе (см. конец блока).
+            val rescheduleTasks = mutableListOf<AlarmEntity>()
             groupIds.forEach { id ->
-              val alarm = repo.byId(id) ?: return@forEach
+              // A3.3: участник мог быть удалён между публикацией плашки и нажатием. Room уже не знает
+              // о нём, но старый системный сигнал/DE-запись могли остаться — тогда locked-путь
+              // прозвонит удалённый будильник. Снимаем его из recovery-плана как завершённого.
+              val alarm = repo.byId(id)
+              if (alarm == null) {
+                releaseFinished(context, id)
+                return@forEach
+              }
               val expected = if (alarm.enabled) {
                 AlarmScheduler.nextTriggerAtMillis(context, repo, alarm)
               } else {
@@ -243,28 +266,109 @@ class PreRingReceiver : BroadcastReceiver() {
                 PreRingPolicy.DisableAction.CancelNotificationOnly -> return@forEach
 
                 PreRingPolicy.DisableAction.CompleteOneShot -> {
-                  // Разовый: «пропустить текущий звонок» = завершить по правилу обычного срабатывания
-                  // (удалить при deleteAfterFiring, иначе выключить).
+                  // DisableAlarm => expected не null (иначе isStillRelevant был бы false).
+                  val ringAt = expected ?: return@forEach
+                  // A3.3 (Q1/Q2): DE-маркер завершения пишем ДО Room — он единственный durable
+                  // DE-факт «это T звонить нельзя»: locked-путь звонит по системному PI без чтения
+                  // Room, а `reArmFromCache` переставит запись из DE-плана после ребута.
+                  // Смерть процесса или отказ записи после Room оставили бы состояние «завершён,
+                  // но звонок разрешён», поэтому отказ DE = отказ действия (как для skip).
+                  val deResult = commitMarker(context, repo, id, ringAt)
+                  if (deResult != MarkerAddResult.Added) {
+                    Log.w(
+                      TAG,
+                      "PreRing id=$id: DE-маркер завершения разового не записан ($deResult) — действие не применено",
+                    )
+                    runCatching {
+                      AlarmEventLog(context).record(
+                        AlarmEventType.ERROR,
+                        "id=$id: DE-маркер завершения разового не записан ($deResult), действие не применено",
+                        System.currentTimeMillis(),
+                      )
+                    }
+                    failedActionIds += id
+                    return@forEach
+                  }
+                  // Маркер авторитетен: снимаем системный сигнал и DE-запись (отказ здесь больше не
+                  // ломает инвариант — нужен только, чтобы не было лишних доставок и честного плана).
+                  releaseFinished(context, alarm.id)
+                  // Только после DE-факта завершаем будильник в Room по правилу обычного срабатывания.
                   if (alarm.deleteAfterFiring) {
                     repo.delete(alarm)
                   } else {
                     repo.update(alarm.copy(enabled = false))
                   }
-                  // Снять системный сигнал (enabled=false → cancel) и пересобрать DE-кэш без этого будильника.
-                  AlarmScheduler.reschedule(context, repo, alarm.copy(enabled = false))
+                  // Полный успех группы всё равно перепланирует и пересоберёт DE-план (идемпотентно).
+                  rescheduleTasks += alarm.copy(enabled = false)
                 }
 
                 PreRingPolicy.DisableAction.SkipCurrentOccurrence -> {
                   // DisableAlarm => expected не null (иначе isStillRelevant был бы false).
                   val ringAt = expected ?: return@forEach
-                  // Повторяющийся: помечаем ТЕКУЩЕЕ срабатывание пропущенным (enabled НЕ меняется),
-                  // reschedule пересчитает следующее непропущенное срабатывание.
-                  repo.addSkipped(id, ringAt)
-                  AlarmScheduler.reschedule(context, repo, alarm)
+                  // A3: DE-маркер — recovery authority. Пишем его СИНХРОННО и проверяем commit(),
+                  // прежде чем считать действие принятым. Без успешного DE commit CE skip не пишем
+                  // и действие не считаем выполненным (плашку оставляем как повторный путь).
+                  val deResult = commitMarker(context, repo, id, ringAt)
+                  if (deResult != MarkerAddResult.Added) {
+                    Log.w(TAG, "PreRing id=$id: DE skip-маркер не записан ($deResult) — пропуск не применён")
+                    runCatching {
+                      AlarmEventLog(context).record(
+                        AlarmEventType.ERROR,
+                        "id=$id: DE skip-маркер не записан ($deResult), пропуск не применён",
+                        System.currentTimeMillis(),
+                      )
+                    }
+                    failedActionIds += id
+                    return@forEach
+                  }
+                  // DE принят → skip авторитетен. CE-запись может упасть — reconcile доберёт из DE.
+                  try {
+                    repo.addSkipped(id, ringAt)
+                  } catch (error: CancellationException) {
+                    throw error
+                  } catch (error: Exception) {
+                    Log.w(TAG, "PreRing id=$id: CE skip не записан — reconcile добавит из DE", error)
+                    runCatching {
+                      AlarmEventLog(context).record(
+                        AlarmEventType.ERROR,
+                        "id=$id: CE skip не записан, reconcile добавит из DE",
+                        System.currentTimeMillis(),
+                      )
+                    }
+                  }
+                  rescheduleTasks += alarm
                 }
               }
             }
-            groupIds.forEach { cancelPreRingNotification(context, it) }
+
+            // R4: при полном успехе перепланируем и снимаем плашку. При частичном отказе НЕ
+            // вызываем reschedule (его schedulePreRing снял бы общую плашку по уже успешному
+            // участнику) — полагаемся на DE/CE markers: старый trigger будет отклонён, а
+            // перепланирование произойдёт при следующем событии/повторном нажатии.
+            if (PreRingPolicy.shouldDismissGroupNotification(failedActionIds)) {
+              rescheduleTasks.forEach { task ->
+                try {
+                  AlarmScheduler.reschedule(context, repo, task)
+                } catch (error: CancellationException) {
+                  throw error
+                } catch (error: Exception) {
+                  Log.w(TAG, "PreRing id=${task.id}: перепланирование после skip не удалось", error)
+                  runCatching {
+                    AlarmEventLog(context).record(
+                      AlarmEventType.ERROR,
+                      "id=${task.id}: перепланирование после skip не удалось (DE-маркер сохранён)",
+                      System.currentTimeMillis(),
+                    )
+                  }
+                }
+              }
+              groupIds.forEach { cancelPreRingNotification(context, it) }
+            } else {
+              Log.w(
+                TAG,
+                "PreRing: частичный отказ группы (failed=$failedActionIds) — плашку оставляем как повторный путь"
+              )
+            }
           } catch (error: CancellationException) {
             throw error
           } catch (error: Exception) {
@@ -274,6 +378,47 @@ class PreRingReceiver : BroadcastReceiver() {
           }
         }
       }
+    }
+  }
+
+  /**
+   * A3.4 (C4): записать DE-маркер с одной внеплановой уборкой при заполненной ёмкости.
+   *
+   * «Заполнено» ([MarkerAddResult.LimitReached]) и «ошибка записи» ([MarkerAddResult.WriteFailed]) —
+   * разные события: только первое лечится уборкой. Уборка — [AlarmScheduler.performMaintenance],
+   * она не вызывает `reschedule`/`schedulePreRing` и поэтому не снимает общую плашку: неуспешный
+   * участник группы сохраняет повторный путь. Повтор добавления ровно один.
+   */
+  private suspend fun commitMarker(
+    context: Context,
+    repo: AlarmRepository,
+    alarmId: Long,
+    ringAt: Long,
+  ): MarkerAddResult {
+    val store = DirectBootAlarmStore(context)
+    val first = store.addSkipped(alarmId, ringAt)
+    if (markerAddRecovery(first) != MarkerAddRecovery.RetryAfterMaintenance) return first
+    val outcome = AlarmScheduler.performMaintenance(context, repo, force = true)
+    Log.w(TAG, "PreRing id=$alarmId: ёмкость маркеров заполнена — внеплановая уборка: $outcome")
+    return store.addSkipped(alarmId, ringAt)
+  }
+
+  /**
+   * A3.3: снять участника из системного сигнала и DE-плана сразу, не дожидаясь общего reschedule
+   * группы (см. [AlarmScheduler.releaseFinishedAlarm]). Отказ записи не выдаём за успех
+   * диагностикой, но и плашку «на всякий случай» не оставляем: Room уже изменён, повторять
+   * действие пользователю нечего.
+   */
+  private fun releaseFinished(context: Context, alarmId: Long) {
+    if (AlarmScheduler.releaseFinishedAlarm(context, alarmId)) return
+    Log.w(TAG, "PreRing id=$alarmId: DE-запись снятого будильника не удалена (commit=false)")
+    runCatching {
+      AlarmEventLog(context).record(
+        AlarmEventType.ERROR,
+        "id=$alarmId: DE-запись снятого будильника не удалена (commit=false) — " +
+          "после ребута в locked-режиме возможен старый звонок",
+        System.currentTimeMillis(),
+      )
     }
   }
 
