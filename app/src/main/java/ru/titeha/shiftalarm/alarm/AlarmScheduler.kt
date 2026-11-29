@@ -503,6 +503,32 @@ object AlarmScheduler {
   }
 
   /**
+   * D5.3: удаление будильника пользователем — сначала id из DE recovery-плана (`cache_v1`),
+   * затем оба системных сигнала (base + pre-ring).
+   *
+   * Порядок важен: если сначала снять сигналы, при отказе DE-записи в `cache_v1` остаётся запись
+   * удаляемого будильника — после reboot до unlock `reArmFromCache` перевыставит её, а
+   * `handleAlarmLocked` пропустит через `FiringPolicy.planAdmits` (звонок удалённого будильника).
+   * Отказ DE-записи — отказ удаления: сигналы не трогаются, будильник остаётся рабочим, ошибка
+   * видна вызывающему слою. Широкий `rescheduleAll` не вызывается: он не должен трогать общие
+   * pre-ring плашки.
+   */
+  fun deleteAlarm(context: Context, alarmId: Long): Boolean {
+    val outcome = deleteAlarmOutcome(
+      removeFromDePlan = { DirectBootAlarmStore(context).removeAll(alarmId) },
+      cancelSignals = { cancel(context, alarmId) },
+    )
+    if (outcome == DeleteAlarmOutcome.DePlanRejected) {
+      Log.w(
+        TAG,
+        "Удаление id=$alarmId: DE-план не подтвердил снятие — сигналы и запись не тронуты",
+      )
+      return false
+    }
+    return true
+  }
+
+  /**
    * Тихий точный сигнал за [PreRingPolicy.LEAD_MINUTES] минут до звонка (NF1): по нему
    * `PreRingReceiver` покажет плашку «час до звонка» с действием «Выключить будильник».
    * `setExactAndAllowWhileIdle`, а не `setAlarmClock` — чтобы не жечь системный значок

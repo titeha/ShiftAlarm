@@ -570,10 +570,24 @@ class AlarmListViewModel(
         }
     }
 
-    /** Удалить будильник, снять сигнал и записать событие в журнал. */
+    /** Удалить будильник, снять сигналы и записать событие в журнал. */
     fun delete(alarm: AlarmEntity) = viewModelScope.launch {
         try {
-            AlarmScheduler.cancel(context(), alarm.id)
+            /*
+             * D5.3: сначала DE recovery-план, затем системные сигналы. Отказ DE-записи = отказ
+             * удаления: иначе после reboot до unlock locked-путь мог бы перевыставить звонок
+             * удалённого будильника. Ошибка не маскируется: журнал + сообщение пользователю.
+             */
+            if (!AlarmScheduler.deleteAlarm(context(), alarm.id)) {
+                AlarmEventLog(context()).record(
+                    AlarmEventType.ERROR,
+                    "id=${alarm.id}: удаление не выполнено — DE-план не подтвердил снятие",
+                    System.currentTimeMillis()
+                )
+                _userMessages.send("Не удалось удалить будильник — попробуйте ещё раз")
+                return@launch
+            }
+
             RingSessionController.onCancelled(context(), alarm.id)
 
             AlarmEventLog(context()).record(
