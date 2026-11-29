@@ -91,6 +91,7 @@ import ru.titeha.shiftalarm.ui.rememberCurrentMinute
 import ru.titeha.shiftalarm.ui.SettingsScreen
 import ru.titeha.shiftalarm.ui.nextPreviewText
 import ru.titeha.shiftalarm.ui.previewNextOccurrence
+import ru.titeha.shiftalarm.ui.skipNextOffer
 import ru.titeha.shiftalarm.ui.theme.AppTheme
 import ru.titeha.shiftalarm.ui.theme.ThemeMode
 import java.time.DayOfWeek
@@ -316,6 +317,9 @@ class MainActivity : ComponentActivity() {
                 // Включение будильника — уместный момент попросить разрешение на уведомления.
                 if (on) requestNotifications()
               },
+              onSkipNext = { alarm, triggerAtMillis ->
+                vm.skipNextOccurrence(alarm, triggerAtMillis)
+              },
               onDelete = { vm.delete(it) },
               onDuplicate = { vm.duplicate(it) },
               onOpenDiagnostics = { showDiagnostics = true },
@@ -451,6 +455,7 @@ private fun AlarmListScreen(
   onAdd: () -> Unit,
   onEdit: (AlarmEntity) -> Unit,
   onToggle: (AlarmEntity, Boolean) -> Unit,
+  onSkipNext: (AlarmEntity, Long) -> Unit,
   onDelete: (AlarmEntity) -> Unit,
   onDuplicate: (AlarmEntity) -> Unit,
   onOpenDiagnostics: () -> Unit,
@@ -564,6 +569,7 @@ private fun AlarmListScreen(
               globalWeek = globalWeek,
               onClick = { onEdit(alarm) },
               onToggle = { on -> onToggle(alarm, on) },
+              onSkipNext = { triggerAtMillis -> onSkipNext(alarm, triggerAtMillis) },
               onDelete = { onDelete(alarm) },
               onDuplicate = { onDuplicate(alarm) }
             )
@@ -573,6 +579,19 @@ private fun AlarmListScreen(
     }
   }
 }
+
+/**
+ * P2 (1.2.0): снимок подтверждения выключения из строки списка.
+ *
+ * [skipAtMillis] — точное T, показанное пользователю в момент открытия диалога: дальнейшее
+ * переписывание preview (минутный тик, новый skip) не меняет то, что подтверждает пользователь.
+ * `null` — пропуск недоступен, причина в [skipUnavailableReason].
+ */
+private data class OffConfirm(
+  val skipAtMillis: Long? = null,
+  val skipTimeText: String? = null,
+  val skipUnavailableReason: String? = null,
+)
 
 @Composable
 private fun AlarmRow(
@@ -585,12 +604,54 @@ private fun AlarmRow(
   globalWeek: WorkWeek,
   onClick: () -> Unit,
   onToggle: (Boolean) -> Unit,
+  onSkipNext: (Long) -> Unit,
   onDelete: () -> Unit,
   onDuplicate: () -> Unit
 ) {
-  var confirmOff by remember { mutableStateOf(false) }
+  var offConfirm by remember { mutableStateOf<OffConfirm?>(null) }
   var confirmDelete by remember { mutableStateOf(false) }
   var menuOpen by remember { mutableStateOf(false) }
+
+  // P2: ближайший звонок и его подпись считаются ДО диалога, чтобы подтверждение пропуска
+  // получило тот же T, который виден в строке «след:» (и чтобы его можно было заморозить в снимке).
+  val dayOverrides = remember(overrides) {
+    overrides.mapNotNull {
+      it.toDayOverrideOrNull()
+    }
+  }
+
+  val next = remember(
+    alarm,
+    periods,
+    dayOverrides,
+    now,
+    globalWeek,
+    skippedMillis
+  ) {
+    if (!alarm.enabled) {
+      null
+    } else {
+      previewNextOccurrence(
+        alarm = alarm,
+        periods = periods,
+        overrides = dayOverrides,
+        now = now,
+        globalWeek = globalWeek,
+        skippedMillis = skippedMillis
+      )
+    }
+  }
+
+  // «След:» учитывает пропуски CE+DE; пока снимок маркеров не загружен/недоступен —
+  // ожидание/неизвестность, а не старое T как достоверный план.
+  val previewText = remember(next, skippedMarkers, now) {
+    nextPreviewText(
+      next = next,
+      markers = skippedMarkers,
+      today = now.toLocalDate(),
+      wallNowMillis = System.currentTimeMillis()
+    )
+  }
 
   Card(
     modifier = Modifier
@@ -608,49 +669,31 @@ private fun AlarmRow(
         val title = if (alarm.label.isBlank()) timeText else "$timeText · ${alarm.label}"
         Text(title, style = MaterialTheme.typography.headlineMedium)
         Text(describe(alarm), style = MaterialTheme.typography.bodyMedium)
-        if (alarm.enabled) {
-          val dayOverrides = remember(overrides) {
-            overrides.mapNotNull {
-              it.toDayOverrideOrNull()
-            }
-          }
-
-          val next = remember(
-            alarm,
-            periods,
-            dayOverrides,
-            now,
-            globalWeek,
-            skippedMillis
-          ) {
-            previewNextOccurrence(
-              alarm = alarm,
-              periods = periods,
-              overrides = dayOverrides,
-              now = now,
-              globalWeek = globalWeek,
-              skippedMillis = skippedMillis
-            )
-          }
-          // «След:» учитывает пропуски CE+DE; пока снимок маркеров не загружен/недоступен —
-          // ожидание/неизвестность, а не старое T как достоверный план.
-          val previewText = remember(next, skippedMarkers, now) {
-            nextPreviewText(
-              next = next,
-              markers = skippedMarkers,
-              today = now.toLocalDate(),
-              wallNowMillis = System.currentTimeMillis()
-            )
-          }
-          if (previewText != null) {
-            Text(previewText, style = MaterialTheme.typography.bodySmall)
-          }
+        if (previewText != null) {
+          Text(previewText, style = MaterialTheme.typography.bodySmall)
         }
       }
       // Выключение — с подтверждением (чтобы не отключить случайно); включение — сразу.
       Switch(
         checked = alarm.enabled,
-        onCheckedChange = { on -> if (on) onToggle(true) else confirmOff = true }
+        onCheckedChange = { on ->
+          if (on) {
+            onToggle(true)
+          } else {
+            val offer = skipNextOffer(
+              alarm = alarm,
+              next = next,
+              markers = skippedMarkers,
+              today = now.toLocalDate(),
+              wallNowMillis = System.currentTimeMillis()
+            )
+            offConfirm = OffConfirm(
+              skipAtMillis = offer.triggerAtMillis,
+              skipTimeText = offer.timeText,
+              skipUnavailableReason = offer.unavailableReason
+            )
+          }
+        }
       )
       Spacer(Modifier.width(4.dp))
       IconButton(onClick = { confirmDelete = true }) {
@@ -673,18 +716,62 @@ private fun AlarmRow(
     }
   }
 
-  if (confirmOff) {
-    AlertDialog(
-      onDismissRequest = { confirmOff = false },
-      title = { Text("Выключить будильник?") },
-      text = { Text("Он не будет звонить, пока снова не включишь.") },
-      confirmButton = {
-        TextButton(onClick = { onToggle(false); confirmOff = false }) { Text("Выключить") }
-      },
-      dismissButton = {
-        TextButton(onClick = { confirmOff = false }) { Text("Отмена") }
-      }
-    )
+  offConfirm?.let { confirm ->
+    if (AlarmTimes.isOneShot(alarm)) {
+      // Разовый будильник: прежнее выключение целиком, «пропустить и продолжить расписание»
+      // здесь смысла не имеет (единственное срабатывание и есть весь расписание).
+      AlertDialog(
+        onDismissRequest = { offConfirm = null },
+        title = { Text("Выключить будильник?") },
+        text = { Text("Он не будет звонить, пока снова не включишь.") },
+        confirmButton = {
+          TextButton(onClick = { offConfirm = null; onToggle(false) }) { Text("Выключить") }
+        },
+        dismissButton = {
+          TextButton(onClick = { offConfirm = null }) { Text("Отмена") }
+        }
+      )
+    } else {
+      AlertDialog(
+        onDismissRequest = { offConfirm = null },
+        title = { Text("Отключить будильник?") },
+        text = {
+          // Три выбора столбцом: при крупном шрифте ряд из трёх кнопок становится нечитаемым.
+          Column {
+            val skipAt = confirm.skipAtMillis
+            val skipTime = confirm.skipTimeText
+            if (skipAt != null && skipTime != null) {
+              Text(
+                "Пропустить можно только ближайший звонок: $skipTime. " +
+                  "Расписание продолжит работать."
+              )
+            } else {
+              Text(
+                confirm.skipUnavailableReason
+                  ?: "Ближайший звонок неизвестен — пропуск недоступен."
+              )
+            }
+            Spacer(Modifier.height(8.dp))
+            TextButton(
+              onClick = { skipAt?.let { at -> offConfirm = null; onSkipNext(at) } },
+              enabled = skipAt != null,
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Text("Пропустить следующий звонок")
+            }
+            TextButton(
+              onClick = { offConfirm = null; onToggle(false) },
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Text("Выключить до включения вручную")
+            }
+          }
+        },
+        confirmButton = {
+          TextButton(onClick = { offConfirm = null }) { Text("Отмена") }
+        }
+      )
+    }
   }
 
   if (confirmDelete) {
