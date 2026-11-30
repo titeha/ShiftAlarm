@@ -9,13 +9,60 @@ import ru.titeha.shiftalarm.schedule.ShiftCategory
 import ru.titeha.shiftalarm.schedule.ShiftCycleCodec
 import ru.titeha.shiftalarm.schedule.ShiftType
 import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.LocalTime
 
 class AlarmEditorValidatorTest {
     @Test
     fun `разовый будильник проходит проверку`() {
-        assertTrue(AlarmEditorValidator.validateOnce().canSave)
+        assertTrue(
+            AlarmEditorValidator.validateOnce(
+                AlarmEntity(),
+                now = LocalDateTime.of(2026, 6, 25, 7, 0)
+            ).canSave
+        )
     }
+
+    @Test
+    fun `датированный в будущем проходит проверку`() {
+        val result = AlarmEditorValidator.validateOnce(
+            datedAlarm(LocalDate.of(2026, 6, 26)),
+            now = LocalDateTime.of(2026, 6, 25, 7, 0)
+        )
+
+        assertTrue(result.canSave)
+    }
+
+    @Test
+    fun `датированный в прошлом блокирует сохранение`() {
+        val result = AlarmEditorValidator.validateOnce(
+            datedAlarm(LocalDate.of(2026, 6, 24)),
+            now = LocalDateTime.of(2026, 6, 25, 7, 0)
+        )
+
+        assertFalse(result.canSave)
+        assertTrue(result.has(AlarmEditorIssueCode.DATED_TIME_IN_PAST))
+    }
+
+    @Test
+    fun `датированный сегодня с прошедшим временем блокируется`() {
+        val result = AlarmEditorValidator.validateOnce(
+            datedAlarm(LocalDate.of(2026, 6, 25)),
+            now = LocalDateTime.of(2026, 6, 25, 7, 1)
+        )
+
+        assertFalse(result.canSave)
+        assertTrue(result.has(AlarmEditorIssueCode.DATED_TIME_IN_PAST))
+    }
+
+    private fun datedAlarm(date: LocalDate) = AlarmEntity(
+        hour = 7,
+        minute = 0,
+        mode = AlarmEntity.MODE_WEEKLY,
+        daysMask = 0,
+        targetEpochDay = date.toEpochDay()
+    )
 
     @Test
     fun `календарный будильник проходит проверку без дней недели`() {

@@ -1,11 +1,16 @@
 package ru.titeha.shiftalarm.ui
 
 import ru.titeha.shiftalarm.data.AlarmEntity
+import ru.titeha.shiftalarm.schedule.AlarmInstant
+import ru.titeha.shiftalarm.schedule.AlarmTimes
 import ru.titeha.shiftalarm.schedule.ShiftCategory
 import ru.titeha.shiftalarm.schedule.ShiftPresets
 import ru.titeha.shiftalarm.schedule.ShiftCycleCodec
 import ru.titeha.shiftalarm.schedule.ShiftType
+import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
 
 /** Код проблемы, найденной перед сохранением редактора. */
 enum class AlarmEditorIssueCode {
@@ -14,7 +19,8 @@ enum class AlarmEditorIssueCode {
     CUSTOM_CYCLE_EMPTY,
     CUSTOM_CYCLE_TOO_LONG,
     CUSTOM_CYCLE_RING_CONFLICT,
-    SHIFT_GRAPH_NOT_SELECTED
+    SHIFT_GRAPH_NOT_SELECTED,
+    DATED_TIME_IN_PAST
 }
 
 /** Одна понятная пользователю проблема настроек будильника. */
@@ -43,8 +49,46 @@ object AlarmEditorValidator {
     /** Максимальная длина пользовательского сменного цикла после развёртки блоков. */
     const val MAX_CUSTOM_CYCLE_DAYS = 60
 
-    /** Разовый будильник дополнительных правил пока не требует. */
-    fun validateOnce(): AlarmEditorValidation {
+    /**
+     * Разовый будильник: для датированного дата/время должны быть в будущем (D2). Прошедшее время
+     * не переносится на завтра автоматически — сохранение блокируется с объяснением. Legacy-разовый
+     * без даты (ближайшее время) дополнительных правил не требует.
+     */
+    fun validateOnce(
+        alarm: AlarmEntity,
+        now: LocalDateTime = LocalDateTime.now(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): AlarmEditorValidation {
+        if (!AlarmTimes.isDated(alarm)) {
+            return AlarmEditorValidation(emptyList())
+        }
+
+        val epochDay = alarm.targetEpochDay ?: return AlarmEditorValidation(emptyList())
+        val date = try {
+            LocalDate.ofEpochDay(epochDay)
+        } catch (_: Exception) {
+            return AlarmEditorValidation(
+                listOf(
+                    AlarmEditorIssue(
+                        code = AlarmEditorIssueCode.DATED_TIME_IN_PAST,
+                        message = "Не удалось прочитать выбранную дату. Выберите дату и время заново."
+                    )
+                )
+            )
+        }
+        val target = date.atTime(alarm.hour, alarm.minute)
+
+        if (AlarmInstant.epochMilli(target, zone) <= AlarmInstant.epochMilli(now, zone)) {
+            return AlarmEditorValidation(
+                listOf(
+                    AlarmEditorIssue(
+                        code = AlarmEditorIssueCode.DATED_TIME_IN_PAST,
+                        message = "Дата и время уже прошли. Выберите будущие дату и время."
+                    )
+                )
+            )
+        }
+
         return AlarmEditorValidation(emptyList())
     }
 

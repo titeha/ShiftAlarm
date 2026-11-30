@@ -136,9 +136,9 @@ fun AlarmEditorScreen(
   BackHandler {
     requestCancel()
   }
-  val validation = remember(draft, method) {
+  val validation = remember(draft, method, currentMinute) {
     when (method) {
-      EditMethod.ONCE -> AlarmEditorValidator.validateOnce()
+      EditMethod.ONCE -> AlarmEditorValidator.validateOnce(effective(draft, EditMethod.ONCE), currentMinute)
       EditMethod.WEEKLY -> AlarmEditorValidator.validateWeekly(draft)
       EditMethod.CALENDAR -> AlarmEditorValidator.validateCalendar(draft)
       EditMethod.SHIFT -> AlarmEditorValidator.validateShift(draft)
@@ -482,23 +482,72 @@ private fun TimeButton(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
   }
 }
 
-/** Способ «Разово»: время + тумблер «Удалить после срабатывания». */
+/** Способ «Разово»: ближайшее время либо явная календарная дата (1.2.0). */
 @Composable
 private fun OnceContent(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
-  TimeButton(draft, onChange)
-  Spacer(Modifier.height(8.dp))
-  Text(
-    "Прозвонит один раз в ближайшее наступление этого времени.",
-    style = MaterialTheme.typography.bodySmall
+  val dated = draft.targetEpochDay != null
+  var pickingDate by remember { mutableStateOf(false) }
+
+  EqualChips(
+    items = listOf(false, true),
+    columns = 2,
+    label = { if (it) "На дату" else "Ближайшее время" },
+    selected = { dated == it },
+    onSelect = { wantsDate ->
+      if (wantsDate == dated) return@EqualChips
+      onChange(
+        if (wantsDate) {
+          // На дату: стартуем с сегодняшнего дня; пользователь выбирает дату и время.
+          draft.copy(
+            targetEpochDay = draft.targetEpochDay ?: LocalDate.now().toEpochDay(),
+            deleteAfterFiring = false
+          )
+        } else {
+          draft.copy(targetEpochDay = null)
+        }
+      )
+    },
   )
   Spacer(Modifier.height(8.dp))
-  Row(verticalAlignment = Alignment.CenterVertically) {
-    Switch(
-      checked = draft.deleteAfterFiring,
-      onCheckedChange = { onChange(draft.copy(deleteAfterFiring = it)) }
+
+  if (dated) {
+    val target = draft.targetEpochDay?.let { LocalDate.ofEpochDay(it) } ?: LocalDate.now()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Text("Дата:", style = MaterialTheme.typography.titleMedium)
+      Spacer(Modifier.width(8.dp))
+      TextButton(onClick = { pickingDate = true }) {
+        Text(target.localized(), style = MaterialTheme.typography.titleMedium)
+      }
+    }
+    TimeButton(draft, onChange)
+    Spacer(Modifier.height(8.dp))
+    Text(
+      "Прозвонит один раз в выбранные дату и время. После срабатывания будильник удалится.",
+      style = MaterialTheme.typography.bodySmall
     )
-    Spacer(Modifier.width(8.dp))
-    Text("Удалить после срабатывания", style = MaterialTheme.typography.bodyMedium)
+    if (pickingDate) {
+      StartDatePickerDialog(
+        initial = target,
+        onPick = { picked -> onChange(draft.copy(targetEpochDay = picked.toEpochDay())) },
+        onDismiss = { pickingDate = false }
+      )
+    }
+  } else {
+    TimeButton(draft, onChange)
+    Spacer(Modifier.height(8.dp))
+    Text(
+      "Прозвонит один раз в ближайшее наступление этого времени.",
+      style = MaterialTheme.typography.bodySmall
+    )
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Switch(
+        checked = draft.deleteAfterFiring,
+        onCheckedChange = { onChange(draft.copy(deleteAfterFiring = it)) }
+      )
+      Spacer(Modifier.width(8.dp))
+      Text("Удалить после срабатывания", style = MaterialTheme.typography.bodyMedium)
+    }
   }
 }
 

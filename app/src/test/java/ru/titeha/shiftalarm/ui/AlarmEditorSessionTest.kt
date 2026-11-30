@@ -200,6 +200,21 @@ class AlarmEditorSessionTest {
     }
 
     @Test
+    fun `способ ONCE сохраняет выбранную дату и обнуляет маску`() {
+        val dated = alarm.copy(
+            mode = AlarmEntity.MODE_WEEKLY,
+            daysMask = AlarmTimes.maskOf(java.time.DayOfWeek.MONDAY),
+            targetEpochDay = 20_700L
+        )
+
+        val effectiveAlarm = effective(draft = dated, method = EditMethod.ONCE)
+
+        assertEquals(AlarmEntity.MODE_WEEKLY, effectiveAlarm.mode)
+        assertEquals(0, effectiveAlarm.daysMask)
+        assertEquals(20_700L, effectiveAlarm.targetEpochDay)
+    }
+
+    @Test
     fun `восстановленный календарный черновик не отбрасывается валидатором снимка`() {
         val calendarDraft = alarm.copy(
             mode = AlarmEntity.MODE_CALENDAR,
