@@ -77,6 +77,22 @@ class DatedOneShotTest {
   }
 
   @Test
+  fun `пропущенная дата не даёт следующего срабатывания`() {
+    val alarm = dated()
+    val targetMillis = AlarmInstant.epochMilli(day.atTime(7, 0))
+
+    assertNull(
+      AlarmTimes.nextUnskipped(
+        alarm = alarm,
+        periods = emptyList(),
+        overrides = emptyList(),
+        from = day.minusDays(1).atTime(0, 0),
+        skippedMillis = setOf(targetMillis),
+      )
+    )
+  }
+
+  @Test
   fun `период без будильника не глушит датированный звонок`() {
     // D5: отпуск/больничный и производственный календарь не переносят и не глушат дату.
     val alarm = dated()
