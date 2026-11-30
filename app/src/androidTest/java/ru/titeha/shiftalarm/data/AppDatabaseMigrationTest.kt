@@ -263,4 +263,36 @@ class AppDatabaseMigrationTest {
     }
     db.close()
   }
+
+  @Test
+  fun migrate8To9_addsTargetEpochDayNullable_andPreservesAlarms() {
+    // v8: будильник-смена (колонки targetEpochDay ещё нет).
+    helper.createDatabase(dbName, 8).apply {
+      execSQL(
+        "INSERT INTO alarms " +
+          "(label, enabled, hour, minute, mode, daysMask, presetId, anchorEpochDay, " +
+          "deleteAfterFiring, freezeCycleDuringOff, cycleSpec, honorHolidays, polarity, isStudy) " +
+          "VALUES ('Смена', 1, 7, 0, 'shift', 0, '2x2', 20000, 0, 0, NULL, 0, 'WORK', 0)"
+      )
+      close()
+    }
+
+    val db = helper.runMigrationsAndValidate(dbName, 9, true, AppDatabase.MIGRATION_8_9)
+
+    // Старая запись на месте, новая колонка NULL (= прежнее поведение).
+    db.query("SELECT label, enabled, targetEpochDay FROM alarms").use { c ->
+      assertTrue("ожидалась сохранённая строка будильника", c.moveToFirst())
+      assertEquals("Смена", c.getString(0))
+      assertEquals(1, c.getInt(1))
+      assertTrue("targetEpochDay должен быть NULL после миграции", c.isNull(2))
+    }
+
+    // Колонка принимает датированное значение (INTEGER, nullable).
+    db.execSQL("UPDATE alarms SET targetEpochDay = 20700 WHERE label = 'Смена'")
+    db.query("SELECT targetEpochDay FROM alarms").use { c ->
+      assertTrue(c.moveToFirst())
+      assertEquals(20700L, c.getLong(0))
+    }
+    db.close()
+  }
 }
