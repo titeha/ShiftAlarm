@@ -24,7 +24,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.titeha.shiftalarm.alarm.AlarmScheduler
 import ru.titeha.shiftalarm.alarm.DirectBootAlarmStore
+import ru.titeha.shiftalarm.alarm.MarkerAddResult
 import ru.titeha.shiftalarm.alarm.RingSessionController
+import ru.titeha.shiftalarm.alarm.SkipNextRequest
+import ru.titeha.shiftalarm.alarm.SkipNextResult
+import ru.titeha.shiftalarm.alarm.SkipStaleReason
 import ru.titeha.shiftalarm.alarm.SkippedMarkersSnapshot
 import ru.titeha.shiftalarm.alarm.SkippedUnion
 import ru.titeha.shiftalarm.data.AlarmEntity
@@ -107,6 +111,54 @@ internal const val WORK_WEEK_RESCHEDULE_INCOMPLETE =
 
 internal const val RESCHEDULE_INCOMPLETE =
     "Не удалось перепланировать будильники — проверьте их в списке"
+
+/**
+ * P2 (1.2.0): текст результата пропуска следующего звонка. `null` — успех без оговорок
+ * (Switch остаётся включённым, «след:» обновляется через снимок DE-маркеров).
+ *
+ * Ошибки CE-зеркала и перепланирования не выглядят успехом: DE-факт уже принят и не откатывается,
+ * но пользователь видит, что осталось недоделанным, а не считает пропуск полностью применённым.
+ */
+internal fun skipNextMessage(result: SkipNextResult): String? = when (result) {
+    is SkipNextResult.Accepted -> when {
+        result.rescheduleFailed && result.ceMirrorFailed ->
+            "Ближайший звонок выключен, но зеркало и перепланирование не удались — проверьте «след:»"
+
+        result.rescheduleFailed ->
+            "Ближайший звонок выключен, но системный сигнал не перепланирован — проверьте «след:»"
+
+        result.ceMirrorFailed ->
+            "Ближайший звонок выключен; зеркало записи обновится после разблокировки"
+
+        else -> null
+    }
+
+    is SkipNextResult.AlreadySkipped ->
+        "Этот звонок уже выключен — второй раз не выключаем"
+
+    is SkipNextResult.Stale -> when (result.reason) {
+        SkipStaleReason.AlarmMissing -> "Будильник уже удалён — выключать нечего"
+
+        SkipStaleReason.AlarmDisabled -> "Будильник уже выключен"
+
+        SkipStaleReason.OneShot -> "Разовый будильник выключается только целиком"
+
+        SkipStaleReason.NextMoved ->
+            "Расписание изменилось — откройте диалог снова и выберите новый звонок"
+
+        SkipStaleReason.NextUnavailable -> "Ближайший звонок неизвестен — ничего не изменено"
+    }
+
+    is SkipNextResult.DeRefused -> when (result.marker) {
+        MarkerAddResult.LimitReached ->
+            "Не удалось выключить ближайший звонок: хранилище заполнено"
+
+        MarkerAddResult.WriteFailed ->
+            "Не удалось выключить ближайший звонок: запись не подтверждена — будильник не изменён"
+
+        MarkerAddResult.Added -> null // недостижимо: Added означает принято
+    }
+}
 
 /**
  * ViewModel экрана списка: держит потоки Room и операции над будильниками.
@@ -262,6 +314,36 @@ class AlarmListViewModel(
         } catch (error: Exception) {
             Log.e(TAG, "Не удалось переключить будильник id=${alarm.id}", error)
             _userMessages.send("Не удалось изменить будильник")
+        }
+    }
+
+    /**
+     * P2 (1.2.0): пропустить ровно следующий звонок по подтверждённой паре `(id, T)`.
+     *
+     * Тело действия живёт в app-layer ([AlarmScheduler.skipNextOccurrence]) под RESCHEDULE_MUTEX:
+     * DE-маркер → CE-зеркало → перепланирование. Здесь только запуск и исход в сообщение;
+     * `enabled` не меняется, Switch остаётся включённым, а «след:» обновляется через снимок
+     * DE-маркеров без пересоздания Activity.
+     */
+    fun skipNextOccurrence(
+        alarm: AlarmEntity,
+        triggerAtMillis: Long
+    ) = viewModelScope.launch {
+        try {
+            val result = AlarmScheduler.skipNextOccurrence(
+                context = context(),
+                repo = repo,
+                request = SkipNextRequest(
+                    alarmId = alarm.id,
+                    triggerAtMillis = triggerAtMillis
+                )
+            )
+            skipNextMessage(result)?.let { _userMessages.send(it) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Не удалось пропустить звонок id=${alarm.id}", error)
+            _userMessages.send("Не удалось пропустить звонок")
         }
     }
 

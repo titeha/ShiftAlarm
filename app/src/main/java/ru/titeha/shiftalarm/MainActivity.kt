@@ -35,15 +35,19 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -91,6 +95,7 @@ import ru.titeha.shiftalarm.ui.rememberCurrentMinute
 import ru.titeha.shiftalarm.ui.SettingsScreen
 import ru.titeha.shiftalarm.ui.nextPreviewText
 import ru.titeha.shiftalarm.ui.previewNextOccurrence
+import ru.titeha.shiftalarm.ui.skipNextOffer
 import ru.titeha.shiftalarm.ui.theme.AppTheme
 import ru.titeha.shiftalarm.ui.theme.ThemeMode
 import java.time.DayOfWeek
@@ -316,6 +321,9 @@ class MainActivity : ComponentActivity() {
                 // Включение будильника — уместный момент попросить разрешение на уведомления.
                 if (on) requestNotifications()
               },
+              onSkipNext = { alarm, triggerAtMillis ->
+                vm.skipNextOccurrence(alarm, triggerAtMillis)
+              },
               onDelete = { vm.delete(it) },
               onDuplicate = { vm.duplicate(it) },
               onOpenDiagnostics = { showDiagnostics = true },
@@ -451,6 +459,7 @@ private fun AlarmListScreen(
   onAdd: () -> Unit,
   onEdit: (AlarmEntity) -> Unit,
   onToggle: (AlarmEntity, Boolean) -> Unit,
+  onSkipNext: (AlarmEntity, Long) -> Unit,
   onDelete: (AlarmEntity) -> Unit,
   onDuplicate: (AlarmEntity) -> Unit,
   onOpenDiagnostics: () -> Unit,
@@ -564,6 +573,7 @@ private fun AlarmListScreen(
               globalWeek = globalWeek,
               onClick = { onEdit(alarm) },
               onToggle = { on -> onToggle(alarm, on) },
+              onSkipNext = { triggerAtMillis -> onSkipNext(alarm, triggerAtMillis) },
               onDelete = { onDelete(alarm) },
               onDuplicate = { onDuplicate(alarm) }
             )
@@ -573,6 +583,19 @@ private fun AlarmListScreen(
     }
   }
 }
+
+/**
+ * P2 (1.2.0): снимок подтверждения выключения из строки списка.
+ *
+ * [skipAtMillis] — точное T, показанное пользователю в момент открытия диалога: дальнейшее
+ * переписывание preview (минутный тик, новый skip) не меняет то, что подтверждает пользователь.
+ * `null` — пропуск недоступен, причина в [skipUnavailableReason].
+ */
+private data class OffConfirm(
+  val skipAtMillis: Long? = null,
+  val skipTimeText: String? = null,
+  val skipUnavailableReason: String? = null,
+)
 
 @Composable
 private fun AlarmRow(
@@ -585,12 +608,54 @@ private fun AlarmRow(
   globalWeek: WorkWeek,
   onClick: () -> Unit,
   onToggle: (Boolean) -> Unit,
+  onSkipNext: (Long) -> Unit,
   onDelete: () -> Unit,
   onDuplicate: () -> Unit
 ) {
-  var confirmOff by remember { mutableStateOf(false) }
+  var offConfirm by remember { mutableStateOf<OffConfirm?>(null) }
   var confirmDelete by remember { mutableStateOf(false) }
   var menuOpen by remember { mutableStateOf(false) }
+
+  // P2: ближайший звонок и его подпись считаются ДО диалога, чтобы подтверждение пропуска
+  // получило тот же T, который виден в строке «след:» (и чтобы его можно было заморозить в снимке).
+  val dayOverrides = remember(overrides) {
+    overrides.mapNotNull {
+      it.toDayOverrideOrNull()
+    }
+  }
+
+  val next = remember(
+    alarm,
+    periods,
+    dayOverrides,
+    now,
+    globalWeek,
+    skippedMillis
+  ) {
+    if (!alarm.enabled) {
+      null
+    } else {
+      previewNextOccurrence(
+        alarm = alarm,
+        periods = periods,
+        overrides = dayOverrides,
+        now = now,
+        globalWeek = globalWeek,
+        skippedMillis = skippedMillis
+      )
+    }
+  }
+
+  // «След:» учитывает пропуски CE+DE; пока снимок маркеров не загружен/недоступен —
+  // ожидание/неизвестность, а не старое T как достоверный план.
+  val previewText = remember(next, skippedMarkers, now) {
+    nextPreviewText(
+      next = next,
+      markers = skippedMarkers,
+      today = now.toLocalDate(),
+      wallNowMillis = System.currentTimeMillis()
+    )
+  }
 
   Card(
     modifier = Modifier
@@ -608,49 +673,31 @@ private fun AlarmRow(
         val title = if (alarm.label.isBlank()) timeText else "$timeText · ${alarm.label}"
         Text(title, style = MaterialTheme.typography.headlineMedium)
         Text(describe(alarm), style = MaterialTheme.typography.bodyMedium)
-        if (alarm.enabled) {
-          val dayOverrides = remember(overrides) {
-            overrides.mapNotNull {
-              it.toDayOverrideOrNull()
-            }
-          }
-
-          val next = remember(
-            alarm,
-            periods,
-            dayOverrides,
-            now,
-            globalWeek,
-            skippedMillis
-          ) {
-            previewNextOccurrence(
-              alarm = alarm,
-              periods = periods,
-              overrides = dayOverrides,
-              now = now,
-              globalWeek = globalWeek,
-              skippedMillis = skippedMillis
-            )
-          }
-          // «След:» учитывает пропуски CE+DE; пока снимок маркеров не загружен/недоступен —
-          // ожидание/неизвестность, а не старое T как достоверный план.
-          val previewText = remember(next, skippedMarkers, now) {
-            nextPreviewText(
-              next = next,
-              markers = skippedMarkers,
-              today = now.toLocalDate(),
-              wallNowMillis = System.currentTimeMillis()
-            )
-          }
-          if (previewText != null) {
-            Text(previewText, style = MaterialTheme.typography.bodySmall)
-          }
+        if (previewText != null) {
+          Text(previewText, style = MaterialTheme.typography.bodySmall)
         }
       }
       // Выключение — с подтверждением (чтобы не отключить случайно); включение — сразу.
       Switch(
         checked = alarm.enabled,
-        onCheckedChange = { on -> if (on) onToggle(true) else confirmOff = true }
+        onCheckedChange = { on ->
+          if (on) {
+            onToggle(true)
+          } else {
+            val offer = skipNextOffer(
+              alarm = alarm,
+              next = next,
+              markers = skippedMarkers,
+              today = now.toLocalDate(),
+              wallNowMillis = System.currentTimeMillis()
+            )
+            offConfirm = OffConfirm(
+              skipAtMillis = offer.triggerAtMillis,
+              skipTimeText = offer.timeText,
+              skipUnavailableReason = offer.unavailableReason
+            )
+          }
+        }
       )
       Spacer(Modifier.width(4.dp))
       IconButton(onClick = { confirmDelete = true }) {
@@ -673,18 +720,29 @@ private fun AlarmRow(
     }
   }
 
-  if (confirmOff) {
-    AlertDialog(
-      onDismissRequest = { confirmOff = false },
-      title = { Text("Выключить будильник?") },
-      text = { Text("Он не будет звонить, пока снова не включишь.") },
-      confirmButton = {
-        TextButton(onClick = { onToggle(false); confirmOff = false }) { Text("Выключить") }
-      },
-      dismissButton = {
-        TextButton(onClick = { confirmOff = false }) { Text("Отмена") }
-      }
-    )
+  offConfirm?.let { confirm ->
+    if (AlarmTimes.isOneShot(alarm)) {
+      // Разовый будильник: прежнее выключение целиком, «пропустить и продолжить расписание»
+      // здесь смысла не имеет (единственное срабатывание и есть весь расписание).
+      AlertDialog(
+        onDismissRequest = { offConfirm = null },
+        title = { Text("Выключить будильник?") },
+        text = { Text("Он не будет звонить, пока снова не включишь.") },
+        confirmButton = {
+          TextButton(onClick = { offConfirm = null; onToggle(false) }) { Text("Выключить") }
+        },
+        dismissButton = {
+          TextButton(onClick = { offConfirm = null }) { Text("Отмена") }
+        }
+      )
+    } else {
+      RecurringOffDialog(
+        confirm = confirm,
+        onSkip = { at -> offConfirm = null; onSkipNext(at) },
+        onDisable = { offConfirm = null; onToggle(false) },
+        onCancel = { offConfirm = null }
+      )
+    }
   }
 
   if (confirmDelete) {
@@ -699,6 +757,65 @@ private fun AlarmRow(
         TextButton(onClick = { confirmDelete = false }) { Text("Отмена") }
       }
     )
+  }
+}
+
+/**
+ * P2: три равнозначных выбора при выключении повторяющегося будильника.
+ *
+ * Кнопки с рамкой, одинаковая ширина и один столбец: так они читаются как три варианта одного
+ * решения, а при крупном шрифте не превращаются в нечитабельный ряд и не разъезжаются по краям.
+ * [confirm] — снимок из момента открытия диалога: T не пересчитывается под пользователем.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RecurringOffDialog(
+  confirm: OffConfirm,
+  onSkip: (Long) -> Unit,
+  onDisable: () -> Unit,
+  onCancel: () -> Unit
+) {
+  val skipAt = confirm.skipAtMillis
+  BasicAlertDialog(onDismissRequest = onCancel) {
+    Surface(
+      shape = MaterialTheme.shapes.extraLarge,
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      tonalElevation = 6.dp
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 24.dp, vertical = 20.dp)
+      ) {
+        Text("Отключить будильник?", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(10.dp))
+        Text(
+          if (skipAt != null) {
+            "Ближайший звонок: ${confirm.skipTimeText}. Расписание продолжит работать."
+          } else {
+            confirm.skipUnavailableReason
+              ?: "Ближайший звонок неизвестен — выключить его нельзя."
+          },
+          style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(18.dp))
+        OutlinedButton(
+          onClick = { skipAt?.let(onSkip) },
+          enabled = skipAt != null,
+          modifier = Modifier.fillMaxWidth()
+        ) { Text("Выключить этот звонок") }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+          onClick = onDisable,
+          modifier = Modifier.fillMaxWidth()
+        ) { Text("Выключить совсем") }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+          onClick = onCancel,
+          modifier = Modifier.fillMaxWidth()
+        ) { Text("Отмена") }
+      }
+    }
   }
 }
 

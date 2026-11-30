@@ -75,3 +75,76 @@ internal fun formatPreviewNext(value: LocalDateTime, today: LocalDate): String {
         "%02d.%02d %s".format(value.dayOfMonth, value.monthValue, time)
     }
 }
+
+/**
+ * P2 (1.2.0): что диалог выключения может предложить как «пропустить следующий звонок».
+ *
+ * [triggerAtMillis] — ровно то T, которое показано пользователю и уйдёт в подтверждение (snapshot
+ * диалога, а не автоматически переписанный preview). `null` — пропуск недоступен, причина в
+ * [unavailableReason]; постоянное выключение остаётся отдельным выбором.
+ */
+internal data class SkipNextOffer(
+    val triggerAtMillis: Long? = null,
+    val timeText: String? = null,
+    val unavailableReason: String? = null,
+) {
+    val available: Boolean get() = triggerAtMillis != null
+}
+
+/**
+ * Текст даты/времени для подтверждения пропуска: без года, если год текущий; время обязательно.
+ * Формат отличен от «след:», потому что событие может быть не завтра (сменный график, отпуск).
+ */
+internal fun skipOccurrenceText(value: LocalDateTime, today: LocalDate): String {
+    val time = "%02d:%02d".format(value.hour, value.minute)
+    val date = when {
+        value.toLocalDate() == today -> "сегодня"
+        value.year == today.year -> "%02d.%02d".format(value.dayOfMonth, value.monthValue)
+        else -> "%02d.%02d.%d".format(value.dayOfMonth, value.monthValue, value.year)
+    }
+    return "$date в $time"
+}
+
+/**
+ * P2: доступен ли пропуск из диалога выключения и с каким T.
+ *
+ * Пропуск не предлагается, если:
+ * - будильник разовый — для него сохраняется прежнее выключение целиком ([SkipNextOffer.unavailableReason]);
+ * - снимок DE-маркеров ещё не загружен или повреждён: в этом случае «следующее» неизвестно
+ *   достоверно, и догадка не выдаётся за подтверждённое действие;
+ * - ближайшего непропущенного срабатывания нет или оно уже прошло по настенным часам.
+ */
+internal fun skipNextOffer(
+    alarm: AlarmEntity,
+    next: LocalDateTime?,
+    markers: SkippedMarkersSnapshot,
+    today: LocalDate,
+    wallNowMillis: Long,
+): SkipNextOffer {
+    if (AlarmTimes.isOneShot(alarm)) {
+        return SkipNextOffer(
+            unavailableReason = "Разовый будильник выключается только целиком."
+        )
+    }
+    when (markers) {
+        SkippedMarkersSnapshot.Loading -> return SkipNextOffer(
+            unavailableReason = "Данные о звонках ещё загружаются — попробуйте через секунду."
+        )
+
+        SkippedMarkersSnapshot.Unavailable -> return SkipNextOffer(
+            unavailableReason = "Не удалось прочитать данные о звонках — выключить ближайший нельзя."
+        )
+
+        is SkippedMarkersSnapshot.Loaded -> Unit
+    }
+    val atMillis = next
+        ?.takeIf { AlarmInstant.epochMilli(it) > wallNowMillis }
+        ?.let { AlarmInstant.epochMilli(it) }
+        ?: return SkipNextOffer(
+            unavailableReason = "Ближайший звонок неизвестен — выключить его нельзя."
+        )
+    return SkipNextOffer(
+        triggerAtMillis = atMillis,
+        timeText = skipOccurrenceText(next, today),
+    )
+}

@@ -382,12 +382,14 @@ class PreRingReceiver : BroadcastReceiver() {
   }
 
   /**
-   * A3.4 (C4): записать DE-маркер с одной внеплановой уборкой при заполненной ёмкости.
+   * A3.4 (C4)/P2: записать DE-маркер с одной внеплановой уборкой при заполненной ёмкости.
    *
    * «Заполнено» ([MarkerAddResult.LimitReached]) и «ошибка записи» ([MarkerAddResult.WriteFailed]) —
    * разные события: только первое лечится уборкой. Уборка — [AlarmScheduler.performMaintenance],
    * она не вызывает `reschedule`/`schedulePreRing` и поэтому не снимает общую плашку: неуспешный
    * участник группы сохраняет повторный путь. Повтор добавления ровно один.
+   *
+   * P2: правило живёт в одном месте ([commitSkipMarker]) — его же использует пропуск из списка.
    */
   private suspend fun commitMarker(
     context: Context,
@@ -396,11 +398,13 @@ class PreRingReceiver : BroadcastReceiver() {
     ringAt: Long,
   ): MarkerAddResult {
     val store = DirectBootAlarmStore(context)
-    val first = store.addSkipped(alarmId, ringAt)
-    if (markerAddRecovery(first) != MarkerAddRecovery.RetryAfterMaintenance) return first
-    val outcome = AlarmScheduler.performMaintenance(context, repo, force = true)
-    Log.w(TAG, "PreRing id=$alarmId: ёмкость маркеров заполнена — внеплановая уборка: $outcome")
-    return store.addSkipped(alarmId, ringAt)
+    return commitSkipMarker(
+      add = { store.addSkipped(alarmId, ringAt) },
+      maintenance = { AlarmScheduler.performMaintenance(context, repo, force = true) },
+      onMaintenance = { outcome ->
+        Log.w(TAG, "PreRing id=$alarmId: ёмкость маркеров заполнена — внеплановая уборка: $outcome")
+      },
+    )
   }
 
   /**
