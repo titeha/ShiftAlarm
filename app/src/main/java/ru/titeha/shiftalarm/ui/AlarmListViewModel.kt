@@ -401,27 +401,81 @@ class AlarmListViewModel(
         _saveState.value = AlarmSaveState.Saving
 
         viewModelScope.launch {
-            _saveState.value = when (
-                val result = saveCoordinator.save(
-                    alarm = alarm,
-                    periods = periods,
-                    overrides = overrides
-                )
+            performSave(alarm, periods, overrides)
+        }
+    }
+
+    /**
+     * D5/P3.5: сохранить период вместе с удалением датированных будильников, чьи даты он накрыл.
+     *
+     * Пользователь выбрал «Убрать датированные» в предупреждении редактора. Удаление идёт той же
+     * безопасной границей, что и кнопка «Удалить» ([deleteConfirmed] → `AlarmScheduler.deleteAlarm`:
+     * DE-план → системные сигналы → CE). Период сохраняется только после успешного удаления всех
+     * перечисленных записей: отказ хотя бы одной = период не записан, ошибка видна в редакторе,
+     * выбор можно повторить. Молчаливого удаления или «частичного успеха» не бывает.
+     */
+    fun saveRemovingDated(
+        alarm: AlarmEntity,
+        periods: List<AlarmPeriod>,
+        overrides: List<AlarmOverride>,
+        dated: List<AlarmEntity>
+    ) {
+        if (_saveState.value is AlarmSaveState.Saving) {
+            return
+        }
+
+        _saveState.value = AlarmSaveState.Saving
+
+        viewModelScope.launch {
+            when (
+                val removal = removeDatedAlarms(dated) { victim ->
+                    deleteConfirmed(victim, reason = "датированный удалён при сохранении периода")
+                }
             ) {
-                is AlarmSaveResult.Saved -> {
-                    // Сохранение правок закрывает активную сессию звонка этого будильника.
-                    RingSessionController.onCancelled(context(), result.alarmId)
-                    AlarmSaveState.Saved(
-                        alarmId = result.alarmId,
-                        warningMessage = result.warningMessage
+                is DatedRemovalResult.Rejected -> {
+                    _saveState.value = AlarmSaveState.Failed(
+                        message = "Период не сохранён: удалить датированный будильник не удалось"
                     )
+                    return@launch
                 }
 
-                is AlarmSaveResult.Failed ->
-                    AlarmSaveState.Failed(
-                        message = result.message
-                    )
+                DatedRemovalResult.AllRemoved -> Unit
             }
+
+            if (dated.isNotEmpty()) {
+                _userMessages.send("Датированные будильники удалены: ${dated.size}")
+            }
+
+            performSave(alarm, periods, overrides)
+        }
+    }
+
+    /** Одна попытка сохранения: результат конвертируется в [AlarmSaveState] для экрана. */
+    private suspend fun performSave(
+        alarm: AlarmEntity,
+        periods: List<AlarmPeriod>,
+        overrides: List<AlarmOverride>
+    ) {
+        _saveState.value = when (
+            val result = saveCoordinator.save(
+                alarm = alarm,
+                periods = periods,
+                overrides = overrides
+            )
+        ) {
+            is AlarmSaveResult.Saved -> {
+                // Сохранение правок закрывает активную сессию звонка этого будильника.
+                RingSessionController.onCancelled(context(), result.alarmId)
+                AlarmSaveState.Saved(
+                    alarmId = result.alarmId,
+                    warningMessage = result.warningMessage
+                )
+            }
+
+            is AlarmSaveResult.Failed ->
+                AlarmSaveState.Failed(
+                    message = result.message
+                )
         }
     }
 
