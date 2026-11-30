@@ -40,6 +40,7 @@ import ru.titeha.shiftalarm.data.AlarmRepository
 import ru.titeha.shiftalarm.data.HolidayCalendarRepository
 import ru.titeha.shiftalarm.data.SkippedAlarmOccurrence
 import ru.titeha.shiftalarm.data.SettingsStore
+import ru.titeha.shiftalarm.schedule.AlarmTimes
 import ru.titeha.shiftalarm.schedule.WorkWeekPreset
 
 /** Состояние экрана списка будильников и сгруппированных дочерних данных. */
@@ -290,12 +291,24 @@ class AlarmListViewModel(
             repo.overridesList(alarm.id)
     }
 
-    /** Включить или выключить будильник и перепланировать сигнал. */
+    /**
+     * Включить или выключить будильник и перепланировать сигнал.
+     *
+     * Датированный разовый при ручном выключении УДАЛЯЕТСЯ (D2): истёкших выключенных
+     * датированных записей не существует. Удаление идёт той же безопасной границей, что и
+     * кнопка «Удалить» ([AlarmScheduler.deleteAlarm]), а не простым enabled=false.
+     */
     fun setEnabled(
         alarm: AlarmEntity,
         enabled: Boolean
     ) = viewModelScope.launch {
         try {
+            if (!enabled && AlarmTimes.isDated(alarm)) {
+                if (!deleteConfirmed(alarm, reason = "датированный выключен — удалён")) return@launch
+                _userMessages.send("Датированный будильник удалён")
+                return@launch
+            }
+
             val updated = alarm.copy(enabled = enabled)
             val id = repo.upsert(updated)
 
@@ -315,6 +328,30 @@ class AlarmListViewModel(
             Log.e(TAG, "Не удалось переключить будильник id=${alarm.id}", error)
             _userMessages.send("Не удалось изменить будильник")
         }
+    }
+
+    /**
+     * Удалить запись безопасной границей D5.3 (DE-план → сигналы → CE). false — удаление
+     * отклонено, сообщение пользователю уже отправлено; вызывающий слой не продолжает.
+     */
+    private suspend fun deleteConfirmed(alarm: AlarmEntity, reason: String): Boolean {
+        if (!AlarmScheduler.deleteAlarm(context(), repo, alarm)) {
+            AlarmEventLog(context()).record(
+                AlarmEventType.ERROR,
+                "id=${alarm.id}: удаление не выполнено — DE-план не подтвердил снятие",
+                System.currentTimeMillis()
+            )
+            _userMessages.send("Не удалось удалить будильник — попробуйте ещё раз")
+            return false
+        }
+
+        RingSessionController.onCancelled(context(), alarm.id)
+        AlarmEventLog(context()).record(
+            AlarmEventType.CANCELLED,
+            "id=${alarm.id} ($reason)",
+            System.currentTimeMillis()
+        )
+        return true
     }
 
     /**
@@ -623,6 +660,9 @@ class AlarmListViewModel(
      * задвоить звонки молча). Каскадов не строим — серия покрывается снузом.
      */
     fun duplicate(alarm: AlarmEntity) = viewModelScope.launch {
+        // D3 (1.2.0): датированный разовый не дублируется — копия на ту же дату дала бы второй
+        // звонок или выключенную запись с прошедшей датой. UI также скрывает действие.
+        if (AlarmTimes.isDated(alarm)) return@launch
         try {
             if (alarm.mode == AlarmEntity.MODE_SHIFT) {
                 val periods = repo.periodsList(alarm.id)
@@ -661,23 +701,7 @@ class AlarmListViewModel(
              * unlock locked-путь мог бы перевыставить звонок удалённого будильника). Ошибка не
              * маскируется: журнал + сообщение пользователю.
              */
-            if (!AlarmScheduler.deleteAlarm(context(), repo, alarm)) {
-                AlarmEventLog(context()).record(
-                    AlarmEventType.ERROR,
-                    "id=${alarm.id}: удаление не выполнено — DE-план не подтвердил снятие",
-                    System.currentTimeMillis()
-                )
-                _userMessages.send("Не удалось удалить будильник — попробуйте ещё раз")
-                return@launch
-            }
-
-            RingSessionController.onCancelled(context(), alarm.id)
-
-            AlarmEventLog(context()).record(
-                AlarmEventType.CANCELLED,
-                "id=${alarm.id} (удалён)",
-                System.currentTimeMillis()
-            )
+            deleteConfirmed(alarm, reason = "удалён")
 
         } catch (error: CancellationException) {
             throw error
