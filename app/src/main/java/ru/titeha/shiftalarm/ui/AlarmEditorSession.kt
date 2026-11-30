@@ -50,7 +50,9 @@ internal fun effective(
         EditMethod.ONCE ->
             draft.copy(
                 mode = AlarmEntity.MODE_WEEKLY,
-                daysMask = 0
+                daysMask = 0,
+                // D2: у датированного нет флага «удалить после срабатывания» — он удаляется всегда.
+                deleteAfterFiring = if (draft.targetEpochDay != null) false else draft.deleteAfterFiring
             )
 
         EditMethod.WEEKLY ->

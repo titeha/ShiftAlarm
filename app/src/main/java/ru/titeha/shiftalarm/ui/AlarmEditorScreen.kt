@@ -217,7 +217,7 @@ fun AlarmEditorScreen(
             }
             EditMethod.WEEKLY -> {
               method = EditMethod.WEEKLY
-              draft = draft.copy(mode = AlarmEntity.MODE_WEEKLY)
+              draft = draft.copy(mode = AlarmEntity.MODE_WEEKLY, targetEpochDay = null)
             }
             EditMethod.CALENDAR -> {
               method = EditMethod.CALENDAR
@@ -226,7 +226,8 @@ fun AlarmEditorScreen(
               draft = draft.copy(
                 mode = AlarmEntity.MODE_CALENDAR,
                 honorHolidays = true,
-                deleteAfterFiring = false
+                deleteAfterFiring = false,
+                targetEpochDay = null
               )
             }
             EditMethod.SHIFT -> {
@@ -234,6 +235,7 @@ fun AlarmEditorScreen(
               draft = HolidayModePolicy.normalize(
                 draft.copy(
                   mode = AlarmEntity.MODE_SHIFT,
+                  targetEpochDay = null,
                   // Никакой график по умолчанию не выбран (владелец, 2026-10-10):
                   // пользователь осознанно берёт шаблон или собирает свой с чистого листа.
                   presetId = "",
@@ -255,7 +257,7 @@ fun AlarmEditorScreen(
       )
       Spacer(Modifier.height(12.dp))
       when (method) {
-        EditMethod.ONCE -> OnceContent(draft) { draft = it }
+        EditMethod.ONCE -> OnceContent(draft, { draft = it }, periods, { periods = it })
         EditMethod.WEEKLY -> WeeklyDaysContent(draft, { draft = it }, rememberEditorWeekStart())
         EditMethod.CALENDAR -> CalendarContent(draft) { draft = it }
         EditMethod.SHIFT -> {
@@ -278,14 +280,24 @@ fun AlarmEditorScreen(
       }
     }
     // ── Когда не звонить ──
-    // Разовому вся секция не нужна: он срабатывает один раз в конкретное время — ни праздники
-    // (переклассификация дней), ни периоды-глушилки, ни заморозка цикла к нему не применимы.
-    if (method != EditMethod.ONCE) {
+    // Legacy-разовому («ближайшее время») вся секция не нужна. Датированному периоды тоже НЕ
+    // глушат звонок (D5), но секция остаётся: предупреждение должно срабатывать в обе стороны,
+    // включая создание/правку периода поверх выбранной даты.
+    val datedOnce = method == EditMethod.ONCE && draft.targetEpochDay != null
+    if (method != EditMethod.ONCE || datedOnce) {
       Spacer(Modifier.height(16.dp))
       SectionCard("Когда не звонить") {
+        if (datedOnce) {
+          Text(
+            "Датированный звонок не глушится отпуском, больничным и праздниками. " +
+              "Если дата попадёт в период, редактор предупредит.",
+            style = MaterialTheme.typography.bodySmall
+          )
+          Spacer(Modifier.height(8.dp))
+        }
         // «По выходным и праздникам»: тумблер «Учитывать праздники» не показываем — календарь в этом
         // режиме не выключается (инвариант D-1).
-        if (method != EditMethod.CALENDAR) {
+        if (method != EditMethod.CALENDAR && !datedOnce) {
           HolidaySection(draft = draft, onChange = { draft = it })
           Spacer(Modifier.height(16.dp))
         }
@@ -484,7 +496,12 @@ private fun TimeButton(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
 
 /** Способ «Разово»: ближайшее время либо явная календарная дата (1.2.0). */
 @Composable
-private fun OnceContent(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
+private fun OnceContent(
+  draft: AlarmEntity,
+  onChange: (AlarmEntity) -> Unit,
+  periods: List<AlarmPeriod>,
+  onPeriodsChange: (List<AlarmPeriod>) -> Unit,
+) {
   val dated = draft.targetEpochDay != null
   var pickingDate by remember { mutableStateOf(false) }
 
@@ -532,6 +549,21 @@ private fun OnceContent(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
         onDismiss = { pickingDate = false }
       )
     }
+
+    // D5: предупреждение в обе стороны (дата внутри периода / период поверх даты). Периоды не
+    // меняют момент звонка — поэтому выбор только «оставить» или «убрать период».
+    val covering = draft.targetEpochDay
+      ?.let { DatedPeriodWarning.periodsCovering(periods, it) }
+      .orEmpty()
+    var warningDismissed by remember(draft.targetEpochDay, covering) { mutableStateOf(false) }
+    if (covering.isNotEmpty() && !warningDismissed) {
+      Spacer(Modifier.height(12.dp))
+      DatedPeriodWarningCard(
+        covering = covering,
+        onKeep = { warningDismissed = true },
+        onRemovePeriods = { onPeriodsChange(periods - covering.toSet()) },
+      )
+    }
   } else {
     TimeButton(draft, onChange)
     Spacer(Modifier.height(8.dp))
@@ -547,6 +579,47 @@ private fun OnceContent(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
       )
       Spacer(Modifier.width(8.dp))
       Text("Удалить после срабатывания", style = MaterialTheme.typography.bodyMedium)
+    }
+  }
+}
+
+/** D5: дата датированного будильника попадает в период без будильника. */
+@Composable
+private fun DatedPeriodWarningCard(
+  covering: List<AlarmPeriod>,
+  onKeep: () -> Unit,
+  onRemovePeriods: () -> Unit,
+) {
+  val ranges = covering.joinToString("; ") { p ->
+    val from = LocalDate.ofEpochDay(p.fromEpochDay).localized()
+    val to = LocalDate.ofEpochDay(p.toEpochDay).localized()
+    if (from == to) from else "$from – $to"
+  }
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(12.dp),
+    color = MaterialTheme.colorScheme.secondaryContainer,
+    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+  ) {
+    Column(Modifier.padding(12.dp)) {
+      Text(
+        "Дата попадает в период без будильника",
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.Bold
+      )
+      Spacer(Modifier.height(4.dp))
+      Text(
+        "$ranges. Датированный звонок всё равно прозвучит: периоды не глушат и не переносят выбранную дату.",
+        style = MaterialTheme.typography.bodySmall
+      )
+      Spacer(Modifier.height(8.dp))
+      OutlinedButton(onClick = onKeep, modifier = Modifier.fillMaxWidth()) {
+        Text("Оставить звонок")
+      }
+      Spacer(Modifier.height(8.dp))
+      OutlinedButton(onClick = onRemovePeriods, modifier = Modifier.fillMaxWidth()) {
+        Text("Убрать период")
+      }
     }
   }
 }

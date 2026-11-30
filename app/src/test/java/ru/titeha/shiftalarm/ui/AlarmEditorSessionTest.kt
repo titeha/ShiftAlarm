@@ -204,6 +204,7 @@ class AlarmEditorSessionTest {
         val dated = alarm.copy(
             mode = AlarmEntity.MODE_WEEKLY,
             daysMask = AlarmTimes.maskOf(java.time.DayOfWeek.MONDAY),
+            deleteAfterFiring = true,
             targetEpochDay = 20_700L
         )
 
@@ -212,6 +213,8 @@ class AlarmEditorSessionTest {
         assertEquals(AlarmEntity.MODE_WEEKLY, effectiveAlarm.mode)
         assertEquals(0, effectiveAlarm.daysMask)
         assertEquals(20_700L, effectiveAlarm.targetEpochDay)
+        // D2: у датированного флага «удалить после срабатывания» нет.
+        assertFalse(effectiveAlarm.deleteAfterFiring)
     }
 
     @Test
