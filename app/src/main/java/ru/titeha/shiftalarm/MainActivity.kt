@@ -283,6 +283,16 @@ class MainActivity : ComponentActivity() {
                   overrides
                 )
               },
+              // D5/P3.5: период может накрыть уже существующие датированные будильники.
+              allAlarms = state.alarms,
+              onSaveRemovingDated = { alarm, periods, overrides, dated ->
+                vm.saveRemovingDated(
+                  alarm,
+                  periods,
+                  overrides,
+                  dated
+                )
+              },
               onCancel = {
                 vm.resetSaveState()
                 vm.closeEditor()

@@ -141,6 +141,15 @@ class AlarmEditorSession(
         )
     }
 
+    /**
+     * Периоды, сохранённые на момент открытия редактора.
+     *
+     * Нужны D5/P3.5, чтобы предупреждать только о днях, которые период накрывает впервые,
+     * а не о любом сохранении с уже известным пересечением.
+     */
+    internal fun initialPeriods(): List<AlarmPeriod> =
+        initialPeriodsSnapshot
+
     /** Есть ли изменения относительно состояния при открытии. */
     internal fun hasUnsavedChanges(): Boolean {
         return methodState.value != initialMethod ||
