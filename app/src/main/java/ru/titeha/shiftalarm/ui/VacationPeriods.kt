@@ -2,7 +2,6 @@ package ru.titeha.shiftalarm.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
-import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -20,7 +18,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import ru.titeha.shiftalarm.data.AlarmPeriod
@@ -94,9 +92,13 @@ fun VacationSection(
 
 /**
  * Диалог добавления периода. Два способа ввода:
- *  - «По дату» — [DateRangePicker] (выбор диапазона целиком);
+ *  - «По дату» — две даты (начальная/конечная) стопкой, каждая через [DatePicker];
  *  - «На N дней» — дата начала + число дней.
  * Результат в обоих случаях — период [from]..[to] включительно.
+ *
+ * Собственные поля вместо Material3 DateRangePicker: его заголовок «Начальная дата/Конечная дата»
+ * при крупном шрифте рисуется вертикально и скрывает сетку дней; два поля на всю ширину
+ * используют место и не ломаются (проверено на устройстве при font_scale 1.25).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,7 +113,8 @@ fun AddPeriodDialog(
   var to by remember { mutableStateOf<LocalDate?>(null) }
   var days by remember { mutableStateOf("7") }
   var kind by remember { mutableStateOf(periodKinds.first()) }
-  var showRangePicker by remember { mutableStateOf(false) }
+  var showFromPicker by remember { mutableStateOf(false) }
+  var showToPicker by remember { mutableStateOf(false) }
   var showStartPicker by remember { mutableStateOf(false) }
 
   // Итоговая дата конца: для режима «по дату» — to; для «на N дней» — from + (N-1).
@@ -143,17 +146,28 @@ fun AddPeriodDialog(
       Text("Период без будильника", style = MaterialTheme.typography.titleLarge)
       Spacer(Modifier.height(16.dp))
 
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(selected = byRange, onClick = { byRange = true }, shape = PillShape, label = { Text("По дату") })
-        FilterChip(selected = !byRange, onClick = { byRange = false }, shape = PillShape, label = { Text("На N дней") })
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = byRange, onClick = { byRange = true }, shape = PillShape, modifier = Modifier.weight(1f), label = { Text("По дату", maxLines = 1) })
+        FilterChip(selected = !byRange, onClick = { byRange = false }, shape = PillShape, modifier = Modifier.weight(1f), label = { Text("На N дней", maxLines = 1) })
       }
       Spacer(Modifier.height(16.dp))
 
       if (byRange) {
-        OutlinedButton(onClick = { showRangePicker = true }) {
-          val label = if (from != null && to != null) "${from!!.localized()} – ${to!!.localized()}"
-          else "Выбрать даты"
-          Text(label)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedButton(onClick = { showFromPicker = true }, modifier = Modifier.weight(1f)) {
+            Text(
+              text = from?.let { "Начальная дата\n${it.localized()}" } ?: "Начальная дата",
+              maxLines = 2, softWrap = true, textAlign = TextAlign.Center,
+              style = MaterialTheme.typography.bodyMedium
+            )
+          }
+          OutlinedButton(onClick = { showToPicker = true }, modifier = Modifier.weight(1f)) {
+            Text(
+              text = to?.let { "Конечная дата\n${it.localized()}" } ?: "Конечная дата",
+              maxLines = 2, softWrap = true, textAlign = TextAlign.Center,
+              style = MaterialTheme.typography.bodyMedium
+            )
+          }
         }
       } else {
         OutlinedButton(onClick = { showStartPicker = true }) {
@@ -176,30 +190,50 @@ fun AddPeriodDialog(
       Spacer(Modifier.height(16.dp))
       Text("Тип:", style = MaterialTheme.typography.bodyMedium)
       Spacer(Modifier.height(4.dp))
-      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        periodKinds.forEach { k ->
-          FilterChip(selected = kind == k, onClick = { kind = k }, shape = PillShape, label = { Text(k.label) })
+      Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        periodKinds.chunked(2).forEach { rowKinds ->
+          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            rowKinds.forEach { k ->
+              FilterChip(selected = kind == k, onClick = { kind = k }, shape = PillShape, modifier = Modifier.weight(1f), label = { Text(k.label, maxLines = 1) })
+            }
+            if (rowKinds.size == 1) Spacer(Modifier.weight(1f))
+          }
         }
       }
       Spacer(Modifier.height(8.dp))
     }
   }
 
-  if (showRangePicker) {
-    val state = rememberDateRangePickerState()
+  if (showFromPicker) {
+    val state = rememberDatePickerState(
+      initialSelectedDateMillis = from?.toEpochDay()?.times(86_400_000L)
+    )
     DatePickerDialog(
-      onDismissRequest = { showRangePicker = false },
+      onDismissRequest = { showFromPicker = false },
       confirmButton = {
         TextButton(onClick = {
-          state.selectedStartDateMillis?.let { from = it.utcMillisToDate() }
-          state.selectedEndDateMillis?.let { to = it.utcMillisToDate() }
-          showRangePicker = false
+          state.selectedDateMillis?.let { from = it.utcMillisToDate() }
+          showFromPicker = false
         }) { Text("OK") }
       },
-      dismissButton = { TextButton(onClick = { showRangePicker = false }) { Text("Отмена") } }
-    ) {
-      DateRangePicker(state = state, modifier = Modifier.height(460.dp))
-    }
+      dismissButton = { TextButton(onClick = { showFromPicker = false }) { Text("Отмена") } }
+    ) { DatePicker(state = state) }
+  }
+
+  if (showToPicker) {
+    val state = rememberDatePickerState(
+      initialSelectedDateMillis = to?.toEpochDay()?.times(86_400_000L)
+    )
+    DatePickerDialog(
+      onDismissRequest = { showToPicker = false },
+      confirmButton = {
+        TextButton(onClick = {
+          state.selectedDateMillis?.let { to = it.utcMillisToDate() }
+          showToPicker = false
+        }) { Text("OK") }
+      },
+      dismissButton = { TextButton(onClick = { showToPicker = false }) { Text("Отмена") } }
+    ) { DatePicker(state = state) }
   }
 
   if (showStartPicker) {
