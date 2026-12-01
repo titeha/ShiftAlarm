@@ -179,9 +179,9 @@ class AlarmReceiver : BroadcastReceiver() {
     AlarmService.start(context, alarm.id, alarm.label, firedAtMillis)
 
     when {
-      isOneShot(alarm) && alarm.deleteAfterFiring -> {
-        // Разовое срабатывание не идёт через перепланирование: DE-запись уже убрана выше,
-        // осталось применить к Room окончательно.
+      isOneShot(alarm) && AlarmTimes.autoDeletesAfterFiring(alarm) -> {
+        // Датированный (D2) и legacy-разовый с флагом — удаляем. Иначе запись осталась бы
+        // выключенной с прошедшей датой.
         repo.delete(alarm)
       }
 

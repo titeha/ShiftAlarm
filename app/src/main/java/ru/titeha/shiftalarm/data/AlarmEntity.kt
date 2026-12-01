@@ -9,6 +9,8 @@ import androidx.room.PrimaryKey
  * Режимы (mode):
  *  - [MODE_WEEKLY] — по дням недели через [daysMask]. Пустая маска (0) = разовый: сработает
  *    в ближайшее подходящее время и затем отключится (или удалится при [deleteAfterFiring]).
+ *    Если задан [targetEpochDay] — датированный разовый: ровно один звонок в выбранную местную
+ *    календарную дату и время; после срабатывания или ручного выключения запись удаляется.
  *  - [MODE_SHIFT]  — по графику смен ([presetId] + [anchorEpochDay]).
  *  - [MODE_CALENDAR] — по производственному календарю страны (точка расширения
  *    [ru.titeha.shiftalarm.schedule.ProductionCalendars.DEFAULT_COUNTRY], сейчас «RU»):
@@ -62,7 +64,15 @@ data class AlarmEntity(
    * типами периодов (Каникулы/Сессия), скрытием «+блок» и бейджем чётной/нечётной недели.
    * Сбрасывается в false при выборе пресета или «Свой цикл».
    */
-  val isStudy: Boolean = false
+  val isStudy: Boolean = false,
+  /**
+   * Явная местная календарная дата (epoch day) датированного разового будильника.
+   *
+   * Действует только для weekly с пустой маской ([daysMask] = 0). null — legacy-разовый
+   * («ближайшее время») или повторяющаяся запись. Для датированного [deleteAfterFiring] не
+   * используется: запись удаляется после срабатывания и при ручном выключении (D2).
+   */
+  val targetEpochDay: Long? = null
 ) {
   companion object {
     const val MODE_WEEKLY = "weekly"

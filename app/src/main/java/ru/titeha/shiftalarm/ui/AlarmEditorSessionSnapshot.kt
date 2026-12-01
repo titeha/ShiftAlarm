@@ -38,7 +38,8 @@ internal data class AlarmEditorSessionSnapshot(
  */
 internal object AlarmEditorSessionSnapshotCodec {
     // v2 — добавлено поле alarm.isStudy. Старые снимки v1 отбрасываются (восстановление best-effort).
-    private const val FORMAT_VERSION = 2
+    // v3 — добавлено поле alarm.targetEpochDay (датированный разовый, 1.2.0).
+    private const val FORMAT_VERSION = 3
 
     /** Около 96 КиБ до Base64 и около 128 КиБ после кодирования. */
     private const val MAX_RAW_BYTES = 96 * 1024
@@ -167,6 +168,7 @@ internal object AlarmEditorSessionSnapshotCodec {
         writeBoolean(alarm.honorHolidays)
         writeStringValue(alarm.polarity)
         writeBoolean(alarm.isStudy)
+        writeNullableLong(alarm.targetEpochDay)
     }
 
     private fun DataInputStream.readAlarm(): AlarmEntity {
@@ -185,7 +187,8 @@ internal object AlarmEditorSessionSnapshotCodec {
             freezeCycleDuringOff = readBoolean(),
             honorHolidays = readBoolean(),
             polarity = readStringValue(),
-            isStudy = readBoolean()
+            isStudy = readBoolean(),
+            targetEpochDay = readNullableLong()
         )
 
         require(alarm.id >= 0L) {
@@ -375,6 +378,25 @@ internal object AlarmEditorSessionSnapshotCodec {
         Int? {
         return if (readBoolean()) {
             readInt()
+        } else {
+            null
+        }
+    }
+
+    private fun DataOutputStream.writeNullableLong(
+        value: Long?
+    ) {
+        writeBoolean(value != null)
+
+        if (value != null) {
+            writeLong(value)
+        }
+    }
+
+    private fun DataInputStream.readNullableLong():
+        Long? {
+        return if (readBoolean()) {
+            readLong()
         } else {
             null
         }

@@ -172,6 +172,31 @@ class AlarmEditorSessionSnapshotTest {
         )
     }
 
+    @Test
+    fun `датированный черновик переживает снимок`() {
+        val snapshot = sampleSnapshot().copy(
+            currentAlarm =
+                AlarmEntity(
+                    id = 7L,
+                    hour = 7,
+                    minute = 30,
+                    mode = AlarmEntity.MODE_WEEKLY,
+                    daysMask = 0,
+                    targetEpochDay = 20_700L
+                ),
+            currentMethod = EditMethod.ONCE,
+            discardDialogVisible = false
+        )
+
+        val decoded =
+            AlarmEditorSessionSnapshotCodec
+                .encodeOrNull(snapshot)
+                ?.let(AlarmEditorSessionSnapshotCodec::decodeOrNull)
+
+        assertEquals(20_700L, decoded?.currentAlarm?.targetEpochDay)
+        assertEquals(EditMethod.ONCE, decoded?.currentMethod)
+    }
+
     private fun sampleSnapshot():
         AlarmEditorSessionSnapshot {
         val initialAlarm = AlarmEntity(

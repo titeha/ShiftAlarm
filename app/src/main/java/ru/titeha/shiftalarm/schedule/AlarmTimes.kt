@@ -6,6 +6,7 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
 
 /**
  * Чистый (без Android и I/O) расчёт ближайшего срабатывания одного будильника.
@@ -53,6 +54,9 @@ object AlarmTimes {
    * [globalWeek] — глобальная рабочая неделя пользователя (Q1=1а: глобальная настройка;
    * подключение настройки — TC03). По умолчанию — стандартная неделя страны, поэтому поведение
    * существующих вызовов и сохранённых будильников не меняется до появления настройки.
+   *
+   * [zone] — часовой пояс для датированного разового: выбранные местные дата/время остаются
+   * прежними, а абсолютный момент (и проверка «ещё впереди») пересчитываются в этой зоне.
    */
   fun next(
     alarm: AlarmEntity,
@@ -60,7 +64,14 @@ object AlarmTimes {
     overrides: List<ScheduleOverrides.DayOverride>,
     from: LocalDateTime,
     globalWeek: WorkWeek = CountryProfile.RU.standardWeek,
+    zone: ZoneId = ZoneId.systemDefault(),
   ): LocalDateTime? {
+    // Датированный разовый — ровно один момент: явная местная дата + время. Ни календарь, ни
+    // периоды без будильника, ни правки смен на него не действуют (D5): пользователь выбрал дату.
+    // Сравнение — по абсолютному моменту, чтобы DST-пробел (несуществующее локальное время сдвигается
+    // вперёд в AlarmInstant) не отменял ещё не наступивший звонок.
+    if (isDated(alarm)) return datedNext(alarm, from, zone)
+
     // Производственный календарь — в режиме calendar всегда (D-1), иначе по флагу honorHolidays.
     // calendarFor() покрывает год отсчёта и следующий (поиск может уйти за границу года); берёт из
     // кэша (обновляемого с офиц. источника), иначе встроенные данные. Год без данных → лишь Сб/Вс.
@@ -216,6 +227,47 @@ object AlarmTimes {
     effectiveMode(alarm) == AlarmEntity.MODE_WEEKLY && alarm.daysMask == 0
 
   /**
+   * Датированный разовый будильник (1.2.0): weekly + пустая маска + явная местная дата.
+   *
+   * Только такой подтип получает новые правила D1/D2/D5. Legacy-разовый без даты
+   * (`daysMask = 0`, `targetEpochDay = null`) сохраняет прежнее поведение и
+   * [AlarmEntity.deleteAfterFiring].
+   */
+  fun isDated(alarm: AlarmEntity): Boolean =
+    effectiveMode(alarm) == AlarmEntity.MODE_WEEKLY &&
+      alarm.daysMask == 0 &&
+      alarm.targetEpochDay != null
+
+  /**
+   * Удаляется ли запись после реального срабатывания или ручного выключения.
+   *
+   * Датированный разовый удаляется всегда (D2, без отдельного флага), legacy-разовый — только
+   * при включённом [AlarmEntity.deleteAfterFiring]. Повторяющиеся сюда не относятся.
+   */
+  fun autoDeletesAfterFiring(alarm: AlarmEntity): Boolean =
+    isDated(alarm) || alarm.deleteAfterFiring
+
+  /**
+   * Ближайшее (и единственное) срабатывание датированного будильника строго после [from].
+   *
+   * Дата — местная календарная: при смене часового пояса остаются выбранные дата и время, а
+   * абсолютный момент пересчитывается ([AlarmInstant]). Прошедшая дата/время не превращаются в
+   * «завтра»: возвращается null, и будильник просто не планируется. DST (D1) уже реализован
+   * политикой [AlarmInstant]: пробел → первый валидный момент того же дня, наложение → первое
+   * вхождение. Периоды без будильника игнорируются (D5).
+   */
+  private fun datedNext(alarm: AlarmEntity, from: LocalDateTime, zone: ZoneId): LocalDateTime? {
+    val epochDay = alarm.targetEpochDay ?: return null
+    val date = try {
+      LocalDate.ofEpochDay(epochDay)
+    } catch (_: Exception) {
+      return null
+    }
+    val candidate = date.atTime(alarm.hour, alarm.minute)
+    return if (AlarmInstant.epochMilli(candidate, zone) > AlarmInstant.epochMilli(from, zone)) candidate else null
+  }
+
+  /**
    * Ближайшее НЕпропущенное срабатывание строго после [from].
    *
    * [skippedMillis] — epoch-millis срабатываний, помеченных пропущенными (кнопка «Выключить
@@ -255,6 +307,8 @@ object AlarmTimes {
    * Режим calendar — всегда с календарём (инвариант D-1 фазы D), независимо от флага honorHolidays.
    */
   fun usesProductionCalendar(alarm: AlarmEntity): Boolean {
+    // Датированный разовый — конкретный момент, а не график: календарь на него не влияет (D5).
+    if (isDated(alarm)) return false
     if (effectiveMode(alarm) == AlarmEntity.MODE_CALENDAR) return true // D-1: всегда
     if (!alarm.honorHolidays) return false
     return when (effectiveMode(alarm)) {
@@ -305,6 +359,8 @@ object AlarmTimes {
   ): Boolean {
     val mode = effectiveMode(alarm)
     if (mode == AlarmEntity.MODE_SHIFT) return false
+    // Датированный разовый — не повтор: в календаре его не показываем.
+    if (isDated(alarm)) return false
     if (coveredByPeriod(periods, date)) return false // отпуск/больничный/… глушат звонок
 
     if (mode == AlarmEntity.MODE_CALENDAR) {

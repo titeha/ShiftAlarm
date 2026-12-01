@@ -50,7 +50,9 @@ internal fun effective(
         EditMethod.ONCE ->
             draft.copy(
                 mode = AlarmEntity.MODE_WEEKLY,
-                daysMask = 0
+                daysMask = 0,
+                // D2: у датированного нет флага «удалить после срабатывания» — он удаляется всегда.
+                deleteAfterFiring = if (draft.targetEpochDay != null) false else draft.deleteAfterFiring
             )
 
         EditMethod.WEEKLY ->
@@ -138,6 +140,15 @@ class AlarmEditorSession(
             method = methodState.value
         )
     }
+
+    /**
+     * Периоды, сохранённые на момент открытия редактора.
+     *
+     * Нужны D5/P3.5, чтобы предупреждать только о днях, которые период накрывает впервые,
+     * а не о любом сохранении с уже известным пересечением.
+     */
+    internal fun initialPeriods(): List<AlarmPeriod> =
+        initialPeriodsSnapshot
 
     /** Есть ли изменения относительно состояния при открытии. */
     internal fun hasUnsavedChanges(): Boolean {

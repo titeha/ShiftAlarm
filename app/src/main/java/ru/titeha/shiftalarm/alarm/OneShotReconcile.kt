@@ -1,6 +1,7 @@
 package ru.titeha.shiftalarm.alarm
 
 import ru.titeha.shiftalarm.data.AlarmEntity
+import ru.titeha.shiftalarm.schedule.AlarmTimes
 
 /**
  * AUD-10 (R-02): что сделать с будильником по отметке «разовый прозвонил до разблокировки».
@@ -10,7 +11,7 @@ sealed interface FiredOneShotAction {
     /** Будильник по отметке уже удалён — нужно только снять отметку. */
     data object ClearMarkOnly : FiredOneShotAction
 
-    /** Будильник с `deleteAfterFiring` — удалить. */
+    /** Будильник с `deleteAfterFiring` или датированный (D2) — удалить. */
     data class Delete(val alarm: AlarmEntity) : FiredOneShotAction
 
     /** Иначе — выключить (`enabled = false`). */
@@ -25,6 +26,6 @@ sealed interface FiredOneShotAction {
  */
 internal fun firedOneShotAction(alarm: AlarmEntity?): FiredOneShotAction = when {
     alarm == null -> FiredOneShotAction.ClearMarkOnly
-    alarm.deleteAfterFiring -> FiredOneShotAction.Delete(alarm)
+    AlarmTimes.autoDeletesAfterFiring(alarm) -> FiredOneShotAction.Delete(alarm)
     else -> FiredOneShotAction.Disable(alarm)
 }

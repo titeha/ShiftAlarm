@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Checkbox
@@ -97,6 +98,15 @@ fun AlarmEditorScreen(
   session: AlarmEditorSession,
   onSave: (AlarmEntity, List<AlarmPeriod>, List<AlarmOverride>) -> Unit,
   onCancel: () -> Unit,
+  /** D5/P3.5: все будильники списка — вход cross-alarm проверки периода. */
+  allAlarms: List<AlarmEntity>,
+  /** D5/P3.5: удалить перечисленные датированные безопасной границей и только затем сохранить. */
+  onSaveRemovingDated: (
+    AlarmEntity,
+    List<AlarmPeriod>,
+    List<AlarmOverride>,
+    List<AlarmEntity>
+  ) -> Unit,
   isSaving: Boolean = false,
   saveErrorMessage: String? = null,
   onDismissSaveError: () -> Unit = {}
@@ -116,6 +126,9 @@ fun AlarmEditorScreen(
   var showDiscardDialog by session.discardDialogState
   // Отдельный экран редактора графика смен (UI05): цикл-редактор не смешивается с общим.
   var showShiftEditor by remember { mutableStateOf(false) }
+  // D5/P3.5: период накрыл датированные будильники — ждём выбора пользователя до записи.
+  var datedConflict by remember { mutableStateOf(emptyList<AlarmEntity>()) }
+  var confirmDatedRemoval by remember { mutableStateOf(false) }
 
   val isNew = session.isNew
   val currentAlarm = session.currentAlarm()
@@ -136,12 +149,37 @@ fun AlarmEditorScreen(
   BackHandler {
     requestCancel()
   }
-  val validation = remember(draft, method) {
+  val validation = remember(draft, method, currentMinute) {
     when (method) {
-      EditMethod.ONCE -> AlarmEditorValidator.validateOnce()
+      EditMethod.ONCE -> AlarmEditorValidator.validateOnce(effective(draft, EditMethod.ONCE), currentMinute)
       EditMethod.WEEKLY -> AlarmEditorValidator.validateWeekly(draft)
       EditMethod.CALENDAR -> AlarmEditorValidator.validateCalendar(draft)
       EditMethod.SHIFT -> AlarmEditorValidator.validateShift(draft)
+    }
+  }
+
+  /**
+   * D5/P3.5: сохранить, если периоды не накрыли чужие датированные будильники.
+   *
+   * Проверяются только дни, которые черновик накрывает впервые, поэтому повторное сохранение
+   * уже известного пересечения не блокирует запись.
+   */
+  fun requestSave() {
+    if (isSaving || !validation.canSave) {
+      return
+    }
+
+    val conflicts = DatedPeriodWarning.crossAlarmConflicts(
+      currentPeriods = periods,
+      savedPeriods = session.initialPeriods(),
+      alarms = allAlarms,
+      editingAlarmId = currentAlarm.id
+    )
+
+    if (conflicts.isEmpty()) {
+      onSave(currentAlarm, periods, overrides)
+    } else {
+      datedConflict = conflicts
     }
   }
 
@@ -217,7 +255,7 @@ fun AlarmEditorScreen(
             }
             EditMethod.WEEKLY -> {
               method = EditMethod.WEEKLY
-              draft = draft.copy(mode = AlarmEntity.MODE_WEEKLY)
+              draft = draft.copy(mode = AlarmEntity.MODE_WEEKLY, targetEpochDay = null)
             }
             EditMethod.CALENDAR -> {
               method = EditMethod.CALENDAR
@@ -226,7 +264,8 @@ fun AlarmEditorScreen(
               draft = draft.copy(
                 mode = AlarmEntity.MODE_CALENDAR,
                 honorHolidays = true,
-                deleteAfterFiring = false
+                deleteAfterFiring = false,
+                targetEpochDay = null
               )
             }
             EditMethod.SHIFT -> {
@@ -234,6 +273,7 @@ fun AlarmEditorScreen(
               draft = HolidayModePolicy.normalize(
                 draft.copy(
                   mode = AlarmEntity.MODE_SHIFT,
+                  targetEpochDay = null,
                   // Никакой график по умолчанию не выбран (владелец, 2026-10-10):
                   // пользователь осознанно берёт шаблон или собирает свой с чистого листа.
                   presetId = "",
@@ -255,7 +295,7 @@ fun AlarmEditorScreen(
       )
       Spacer(Modifier.height(12.dp))
       when (method) {
-        EditMethod.ONCE -> OnceContent(draft) { draft = it }
+        EditMethod.ONCE -> OnceContent(draft, { draft = it })
         EditMethod.WEEKLY -> WeeklyDaysContent(draft, { draft = it }, rememberEditorWeekStart())
         EditMethod.CALENDAR -> CalendarContent(draft) { draft = it }
         EditMethod.SHIFT -> {
@@ -278,8 +318,8 @@ fun AlarmEditorScreen(
       }
     }
     // ── Когда не звонить ──
-    // Разовому вся секция не нужна: он срабатывает один раз в конкретное время — ни праздники
-    // (переклассификация дней), ни периоды-глушилки, ни заморозка цикла к нему не применимы.
+    // Разовому («ближайшее время» или «на дату») секция не нужна: у него нет повторений, а
+    // датированный звонок периоды не глушат (D5). Периоды остальных типов не затрагиваются.
     if (method != EditMethod.ONCE) {
       Spacer(Modifier.height(16.dp))
       SectionCard("Когда не звонить") {
@@ -338,7 +378,7 @@ fun AlarmEditorScreen(
     ) {
       OutlinedButton(onClick = ::requestCancel, enabled = !isSaving, modifier = Modifier.weight(1f)) { Text("Отмена") }
       Button(
-        onClick = { onSave(currentAlarm, periods, overrides) },
+        onClick = { requestSave() },
         enabled = validation.canSave && !isSaving,
         modifier = Modifier.weight(1f)
       ) {
@@ -357,6 +397,51 @@ fun AlarmEditorScreen(
       }
     }
   }
+
+    // D5/P3.5: период накрыл датированные будильники — три варианта до финального сохранения.
+    if (datedConflict.isNotEmpty() && !confirmDatedRemoval) {
+      PeriodDatedConflictDialog(
+        dated = datedConflict,
+        onKeepPeriod = {
+          datedConflict = emptyList()
+          onSave(currentAlarm, periods, overrides)
+        },
+        onRemoveDated = { confirmDatedRemoval = true },
+        onCancel = { datedConflict = emptyList() }
+      )
+    }
+
+    // Удаление — необратимое действие: отдельное явное подтверждение перед безопасной границей.
+    if (confirmDatedRemoval && datedConflict.isNotEmpty()) {
+      AlertDialog(
+        onDismissRequest = { confirmDatedRemoval = false },
+        title = { Text("Удалить датированные будильники без возврата?") },
+        text = {
+          Column {
+            Text(
+              "Период будет сохранён после удаления. Если удалить не удастся, период не сохранится."
+            )
+            Spacer(Modifier.height(8.dp))
+            datedConflict.forEach { alarm ->
+              Text("• ${datedAlarmLine(alarm)}", style = MaterialTheme.typography.bodyMedium)
+            }
+          }
+        },
+        confirmButton = {
+          TextButton(
+            onClick = {
+              val toRemove = datedConflict
+              datedConflict = emptyList()
+              confirmDatedRemoval = false
+              onSaveRemovingDated(currentAlarm, periods, overrides, toRemove)
+            }
+          ) { Text("Удалить и сохранить") }
+        },
+        dismissButton = {
+          TextButton(onClick = { confirmDatedRemoval = false }) { Text("Отмена") }
+        }
+      )
+    }
 
     if (showDiscardDialog) {
       AlertDialog(
@@ -482,24 +567,143 @@ private fun TimeButton(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
   }
 }
 
-/** Способ «Разово»: время + тумблер «Удалить после срабатывания». */
+/** Способ «Разово»: ближайшее время либо явная календарная дата (1.2.0). */
 @Composable
-private fun OnceContent(draft: AlarmEntity, onChange: (AlarmEntity) -> Unit) {
-  TimeButton(draft, onChange)
-  Spacer(Modifier.height(8.dp))
-  Text(
-    "Прозвонит один раз в ближайшее наступление этого времени.",
-    style = MaterialTheme.typography.bodySmall
+private fun OnceContent(
+  draft: AlarmEntity,
+  onChange: (AlarmEntity) -> Unit,
+) {
+  val dated = draft.targetEpochDay != null
+  var pickingDate by remember { mutableStateOf(false) }
+
+  EqualChips(
+    items = listOf(false, true),
+    columns = 2,
+    label = { if (it) "На дату" else "Ближайшее время" },
+    selected = { dated == it },
+    onSelect = { wantsDate ->
+      if (wantsDate == dated) return@EqualChips
+      onChange(
+        if (wantsDate) {
+          // На дату: стартуем с сегодняшнего дня; пользователь выбирает дату и время.
+          draft.copy(
+            targetEpochDay = draft.targetEpochDay ?: LocalDate.now().toEpochDay(),
+            deleteAfterFiring = false
+          )
+        } else {
+          draft.copy(targetEpochDay = null)
+        }
+      )
+    },
   )
   Spacer(Modifier.height(8.dp))
-  Row(verticalAlignment = Alignment.CenterVertically) {
-    Switch(
-      checked = draft.deleteAfterFiring,
-      onCheckedChange = { onChange(draft.copy(deleteAfterFiring = it)) }
+
+  if (dated) {
+    val target = draft.targetEpochDay?.let { LocalDate.ofEpochDay(it) } ?: LocalDate.now()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Text("Дата:", style = MaterialTheme.typography.titleMedium)
+      Spacer(Modifier.width(8.dp))
+      TextButton(onClick = { pickingDate = true }) {
+        Text(target.localized(), style = MaterialTheme.typography.titleMedium)
+      }
+    }
+    TimeButton(draft, onChange)
+    Spacer(Modifier.height(8.dp))
+    Text(
+      "Прозвонит один раз в выбранные дату и время. После срабатывания будильник удалится.",
+      style = MaterialTheme.typography.bodySmall
     )
-    Spacer(Modifier.width(8.dp))
-    Text("Удалить после срабатывания", style = MaterialTheme.typography.bodyMedium)
+    if (pickingDate) {
+      StartDatePickerDialog(
+        initial = target,
+        onPick = { picked -> onChange(draft.copy(targetEpochDay = picked.toEpochDay())) },
+        onDismiss = { pickingDate = false }
+      )
+    }
+  } else {
+    TimeButton(draft, onChange)
+    Spacer(Modifier.height(8.dp))
+    Text(
+      "Прозвонит один раз в ближайшее наступление этого времени.",
+      style = MaterialTheme.typography.bodySmall
+    )
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Switch(
+        checked = draft.deleteAfterFiring,
+        onCheckedChange = { onChange(draft.copy(deleteAfterFiring = it)) }
+      )
+      Spacer(Modifier.width(8.dp))
+      Text("Удалить после срабатывания", style = MaterialTheme.typography.bodyMedium)
+    }
   }
+}
+
+/**
+ * D5/P3.5: сохранение периода накрыло датированные будильники других записей.
+ *
+ * Три равнозначных выбора столбцом (как в диалоге выключения повторяющегося): оставить период
+ * (датированные продолжат звонить), убрать датированные (с отдельным подтверждением удаления)
+ * или отменить сохранение. Молчаливого удаления/глушения нет.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PeriodDatedConflictDialog(
+  dated: List<AlarmEntity>,
+  onKeepPeriod: () -> Unit,
+  onRemoveDated: () -> Unit,
+  onCancel: () -> Unit,
+) {
+  BasicAlertDialog(onDismissRequest = onCancel) {
+    Surface(
+      shape = MaterialTheme.shapes.extraLarge,
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      tonalElevation = 6.dp
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 24.dp, vertical = 20.dp)
+      ) {
+        Text(
+          "Период накрывает датированные будильники",
+          style = MaterialTheme.typography.headlineSmall
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+          "Отпуск и больничный не глушат выбранную дату — эти звонки прозвучат:",
+          style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(8.dp))
+        dated.forEach { alarm ->
+          Text(
+            "• ${datedAlarmLine(alarm)}",
+            style = MaterialTheme.typography.bodyMedium
+          )
+        }
+        Spacer(Modifier.height(14.dp))
+        OutlinedButton(onClick = onKeepPeriod, modifier = Modifier.fillMaxWidth()) {
+          Text("Оставить период")
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onRemoveDated, modifier = Modifier.fillMaxWidth()) {
+          Text("Убрать датированные")
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
+          Text("Отмена")
+        }
+      }
+    }
+  }
+}
+
+/** Метка, дата и время датированной записи для списка в предупреждении (D5/P3.5). */
+private fun datedAlarmLine(alarm: AlarmEntity): String {
+  val title = alarm.label.ifBlank { "Без названия" }
+  val day = alarm.targetEpochDay?.let { LocalDate.ofEpochDay(it).localized() }.orEmpty()
+  val time = "%02d:%02d".format(alarm.hour, alarm.minute)
+  return "$title — $day, $time"
 }
 
 /**

@@ -283,6 +283,16 @@ class MainActivity : ComponentActivity() {
                   overrides
                 )
               },
+              // D5/P3.5: период может накрыть уже существующие датированные будильники.
+              allAlarms = state.alarms,
+              onSaveRemovingDated = { alarm, periods, overrides, dated ->
+                vm.saveRemovingDated(
+                  alarm,
+                  periods,
+                  overrides,
+                  dated
+                )
+              },
               onCancel = {
                 vm.resetSaveState()
                 vm.closeEditor()
@@ -704,17 +714,19 @@ private fun AlarmRow(
         Icon(Icons.Filled.Delete, contentDescription = "Удалить будильник")
       }
       Box {
-        IconButton(onClick = { menuOpen = true }) {
-          Icon(Icons.Filled.MoreVert, contentDescription = "Ещё")
-        }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-          val duplicateText =
-            if (alarm.mode == AlarmEntity.MODE_SHIFT) "Дублировать (выключенным)"
-            else "Дублировать (+5 мин)"
-          DropdownMenuItem(
-            text = { Text(duplicateText) },
-            onClick = { menuOpen = false; onDuplicate() }
-          )
+        if (!AlarmTimes.isDated(alarm)) {
+          IconButton(onClick = { menuOpen = true }) {
+            Icon(Icons.Filled.MoreVert, contentDescription = "Ещё")
+          }
+          DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            val duplicateText =
+              if (alarm.mode == AlarmEntity.MODE_SHIFT) "Дублировать (выключенным)"
+              else "Дублировать (+5 мин)"
+            DropdownMenuItem(
+              text = { Text(duplicateText) },
+              onClick = { menuOpen = false; onDuplicate() }
+            )
+          }
         }
       }
     }
@@ -722,14 +734,26 @@ private fun AlarmRow(
 
   offConfirm?.let { confirm ->
     if (AlarmTimes.isOneShot(alarm)) {
+      val dated = AlarmTimes.isDated(alarm)
       // Разовый будильник: прежнее выключение целиком, «пропустить и продолжить расписание»
       // здесь смысла не имеет (единственное срабатывание и есть весь расписание).
+      // Датированный при выключении удаляется (D2) — диалог объясняет удаление.
       AlertDialog(
         onDismissRequest = { offConfirm = null },
-        title = { Text("Выключить будильник?") },
-        text = { Text("Он не будет звонить, пока снова не включишь.") },
+        title = { Text(if (dated) "Удалить будильник?" else "Выключить будильник?") },
+        text = {
+          Text(
+            if (dated) {
+              "Датированный будильник удаляется при выключении: истёкших выключенных записей не остаётся."
+            } else {
+              "Он не будет звонить, пока снова не включишь."
+            }
+          )
+        },
         confirmButton = {
-          TextButton(onClick = { offConfirm = null; onToggle(false) }) { Text("Выключить") }
+          TextButton(onClick = { offConfirm = null; onToggle(false) }) {
+            Text(if (dated) "Удалить" else "Выключить")
+          }
         },
         dismissButton = {
           TextButton(onClick = { offConfirm = null }) { Text("Отмена") }
@@ -838,6 +862,11 @@ private fun describe(alarm: AlarmEntity): String {
   // по режиму, а маска дней в этом режиме на расчёт не влияет, поэтому перечислять её неверно.
   if (alarm.mode == AlarmEntity.MODE_CALENDAR) {
     return "По выходным и праздникам"
+  }
+  // Датированный разовый (1.2.0): в карточке видна выбранная местная дата, а не только время.
+  if (AlarmTimes.isDated(alarm)) {
+    val date = alarm.targetEpochDay?.let { LocalDate.ofEpochDay(it) } ?: return "Разовый"
+    return "Разово: %02d.%02d.%d".format(date.dayOfMonth, date.monthValue, date.year)
   }
   val mask = alarm.daysMask
   return when {

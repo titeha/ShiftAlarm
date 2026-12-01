@@ -32,6 +32,15 @@ class OneShotReconcileTest {
   }
 
   @Test
+  fun `датированный без deleteAfterFiring - удалить (D2)`() {
+    val a = alarm(4, deleteAfterFiring = false).copy(
+      daysMask = 0,
+      targetEpochDay = 20_700L,
+    )
+    assertEquals(FiredOneShotAction.Delete(a), firedOneShotAction(a))
+  }
+
+  @Test
   fun `повторное применение по выключенному будильнику идемпотентно`() {
     val a = alarm(3, deleteAfterFiring = false, enabled = false)
     // Повторный reconcile не ломает: решение то же, действие безопасно применяется снова.

@@ -2,6 +2,7 @@ package ru.titeha.shiftalarm.alarm
 
 import ru.titeha.shiftalarm.data.AlarmEntity
 import ru.titeha.shiftalarm.data.AlarmPeriod
+import ru.titeha.shiftalarm.schedule.AlarmInstant
 import ru.titeha.shiftalarm.schedule.AlarmTimes
 import ru.titeha.shiftalarm.schedule.CountryProfile
 import ru.titeha.shiftalarm.schedule.ScheduleOverrides
@@ -104,10 +105,13 @@ object AlarmFireValidator {
       periods = periods,
       overrides = overrides,
       from = scheduledAt.minus(tolerance),
-      globalWeek = globalWeek
+      globalWeek = globalWeek,
+      zone = zoneId
     ) ?: return false
 
-    val differenceMillis = abs(Duration.between(expected, scheduledAt).toMillis())
+    val differenceMillis = abs(
+      AlarmInstant.epochMilli(expected, zoneId) - scheduledTriggerAtMillis
+    )
 
     return differenceMillis <= tolerance.toMillis()
   }

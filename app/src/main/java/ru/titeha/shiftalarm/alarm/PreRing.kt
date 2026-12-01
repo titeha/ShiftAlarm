@@ -293,7 +293,8 @@ class PreRingReceiver : BroadcastReceiver() {
                   // ломает инвариант — нужен только, чтобы не было лишних доставок и честного плана).
                   releaseFinished(context, alarm.id)
                   // Только после DE-факта завершаем будильник в Room по правилу обычного срабатывания.
-                  if (alarm.deleteAfterFiring) {
+                  // Датированный (D2) и legacy-разовый с «удалить после срабатывания» удаляются.
+                  if (AlarmTimes.autoDeletesAfterFiring(alarm)) {
                     repo.delete(alarm)
                   } else {
                     repo.update(alarm.copy(enabled = false))

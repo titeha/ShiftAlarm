@@ -29,6 +29,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  *    значение `mode` (см. [MIGRATION_6_7]); `honorHolidays` остаётся включённым.
  *  - v8 — пропуск текущего звонка из плашки PreRing: таблица `skipped_alarm_occurrences`
  *    (см. [MIGRATION_7_8]).
+ *  - v9 — датированный разовый будильник: nullable-колонка `alarms.targetEpochDay` (местная
+ *    календарная дата; NULL = прежнее поведение, см. [MIGRATION_8_9]).
  */
 @Database(
   entities = [
@@ -37,7 +39,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     AlarmOverride::class,
     SkippedAlarmOccurrence::class
   ],
-  version = 8,
+  version = 9,
   exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -186,6 +188,17 @@ abstract class AppDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Миграция 8→9 (1.2.0, датированный разовый): nullable-колонка `alarms.targetEpochDay`.
+     * NULL — все существующие записи: legacy-разовые и повторяющиеся сохраняют прежнее поведение.
+     * Простой ALTER без дефолта. Проверяется в `AppDatabaseMigrationTest`.
+     */
+    val MIGRATION_8_9 = object : Migration(8, 9) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `alarms` ADD COLUMN `targetEpochDay` INTEGER")
+      }
+    }
+
     fun get(context: Context): AppDatabase =
       instance ?: synchronized(this) {
         instance ?: Room.databaseBuilder(
@@ -200,7 +213,8 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_4_5,
             MIGRATION_5_6,
             MIGRATION_6_7,
-            MIGRATION_7_8
+            MIGRATION_7_8,
+            MIGRATION_8_9
           )
           .build().also { instance = it }
       }
